@@ -40,6 +40,7 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
+        #expect(LiveProviders.forApp("qwen-audio:qwen-audio-3.1-realtime-plus") == "qwen-audio:qwen-audio-3.1-realtime-plus")
     }
 
     @Test func readsTheSpeechModelTool() {

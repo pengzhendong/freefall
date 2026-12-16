@@ -70,7 +70,7 @@ public enum BrainLaunch {
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY",
                        "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
-                       "openai": "OPENAI_API_KEY"][liveVendor]
+                       "openai": "OPENAI_API_KEY", "qwen-audio": "DASHSCOPE_API_KEY"][liveVendor]
         var out: [String] = []
         for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
             out.append(a)

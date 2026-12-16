@@ -424,6 +424,13 @@ public final class ClientSession {
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
+    /// True while the live model's spoken reply is playing: mic upload is
+    /// paused so the speaker cannot feed the model its own voice.
+    public var liveInputMuted: Bool {
+        guard speakLive, live != nil else { return false }
+        return voice.isActive
+    }
+
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }

@@ -35,6 +35,7 @@ LIVE_VENDORS = {
     "openai": "openai",
     "qwen": "qwen",
     "qwen-omni": "qwen",
+    "qwen-audio": "qwen_audio",
     "dashscope": "qwen",
     "fake": "fake",
 }

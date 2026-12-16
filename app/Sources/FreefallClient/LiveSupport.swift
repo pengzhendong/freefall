@@ -196,7 +196,22 @@ public final class VoicePlayer {
     var started = false
     public var onLevel: ((Double) -> Void)?
 
+    // Speaker echo loops back into the mic and makes the model answer itself.
+    // While voice is queued or still decaying after playback, live mic input
+    // is muted (half-duplex) until the speaker tail has cleared.
+    private let lock = NSLock()
+    private var pending = 0
+    private var generation = 0
+    private var quietUntil = 0.0
+    private let tail = 0.35
+
     public init() {}
+
+    public var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending > 0 || Date.timeIntervalSinceReferenceDate < quietUntil
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -214,17 +229,41 @@ public final class VoicePlayer {
             node.play()
             started = true
         }
-        node.scheduleBuffer(buf)
+        lock.lock()
+        pending += 1
+        let gen = generation
+        lock.unlock()
+        node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            self?.finished(gen)
+        }
+    }
+
+    private func finished(_ gen: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen == generation else { return }
+        pending = max(0, pending - 1)
+        if pending == 0 { quietUntil = Date.timeIntervalSinceReferenceDate + tail }
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
+        lock.lock()
+        generation += 1
+        pending = 0
+        quietUntil = 0
+        lock.unlock()
         guard started else { return }
         node.stop()
         node.play()
     }
 
     public func stop() {
+        lock.lock()
+        generation += 1
+        pending = 0
+        quietUntil = 0
+        lock.unlock()
         guard started else { return }
         node.stop()
         engine.stop()

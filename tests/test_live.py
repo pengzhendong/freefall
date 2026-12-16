@@ -1316,3 +1316,184 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_qwen_audio_dispatch_and_session_update(monkeypatch):
+    from freefall.live import TOOLS
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "k")
+    monkeypatch.setenv("FREEFALL_DASHSCOPE_BASE_URL", "https://dashscope.aliyuncs.com/api-ws/v1")
+    cfg = Config(stt_language="zh-CN")
+    b = make_backend("qwen-audio:qwen-audio-3.1-realtime-plus", cfg, speak=True, silence_ms=600)
+    assert isinstance(b, QwenAudioRealtimeBackend)
+    assert b.model == "qwen-audio-3.1-realtime-plus"
+    assert b.voice == "longanqian_v3.1"
+    assert b.language == "zh"
+    assert b.sees_screen is False
+    assert b.max_fps == 0.0
+    assert b.url() == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-plus"
+
+    s = b.session_update("sys", TOOLS)["session"]
+    assert s["modalities"] == ["text", "audio"]
+    assert s["voice"] == "longanqian_v3.1"
+    assert s["instructions"] == "sys"
+    assert s["input_audio_format"] == "pcm"
+    assert s["output_audio_format"] == "pcm"
+    assert s["turn_detection"] == {"type": "server_vad", "threshold": 0.5, "silence_duration_ms": 600}
+    assert s["max_history_turns"] == 50
+    assert s["input_audio_transcription"] == {"language": "zh"}
+    assert {t["function"]["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task", "draw"}
+    assert all(t["type"] == "function" and "function" in t for t in s["tools"])
+
+    legacy = make_backend("qwen:qwen-audio-3.1-realtime-flash", cfg)
+    assert isinstance(legacy, QwenAudioRealtimeBackend)
+    assert legacy.model == "qwen-audio-3.1-realtime-flash"
+    assert legacy.session_update("sys", [])["session"]["modalities"] == ["text"]
+    assert "input_audio_transcription" not in legacy.session_update("sys", [])["session"]
+
+    old = QwenAudioRealtimeBackend("qwen-audio-3.0-realtime-flash", api_key="k", base_url="https://x.invalid/api-ws/v1/")
+    assert old.voice == "longanqian"
+    assert old.url() == "wss://x.invalid/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-flash"
+    assert old.turn_detection() == {"type": "server_vad", "threshold": 0.5, "silence_duration_ms": 300}
+    assert QwenAudioRealtimeBackend(api_key="k", silence_ms=99999).turn_detection()["silence_duration_ms"] == 6000
+    assert QwenAudioRealtimeBackend(api_key="k", silence_ms=1).turn_detection()["silence_duration_ms"] == 200
+    assert QwenAudioRealtimeBackend(api_key="k", base_url="https://x.invalid/api-ws/v1/realtime").url() == (
+        "wss://x.invalid/api-ws/v1/realtime?model=qwen-audio-3.1-realtime-flash"
+    )
+
+
+def test_qwen_audio_send_audio_and_drops_frames():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    async def run():
+        b = QwenAudioRealtimeBackend(api_key="k")
+        b._ws = AsyncMock()
+        await b.send_audio(tone(0.1), 24000)
+        sent = json.loads(b._ws.send.await_args.args[0])
+        assert sent["type"] == "input_audio_buffer.append"
+        pcm = base64.b64decode(sent["audio"])
+        assert abs(len(pcm) // 2 - 1600) <= 1
+        assert await b.send_frame(Frame(jpeg(), 1280, 831, 0)) is False
+        assert b.frames_sent == 0
+        assert b._ws.send.await_count == 1
+
+    asyncio.run(run())
+
+
+def test_qwen_audio_events_transcripts_tools_and_usage():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    messages = [
+        dict(type="input_audio_buffer.speech_started"),
+        dict(type="conversation.item.input_audio_transcription.delta", text="你好", stash="啊"),
+        dict(type="conversation.item.input_audio_transcription.delta", text="你好世界"),
+        dict(type="conversation.item.input_audio_transcription.completed", transcript="你好世界。"),
+        dict(type="input_audio_buffer.speech_stopped"),
+        dict(type="response.audio_transcript.delta", delta="答"),
+        dict(type="response.audio.delta", delta=base64.b64encode(b"\x01\x02\x03").decode()),
+        dict(type="response.function_call_arguments.done", call_id="c1", name="say", arguments='{"text":"hi"}'),
+        dict(type="response.output_item.done", item=dict(type="function_call", call_id="c1", name="say", arguments='{"text":"hi"}')),
+        dict(type="response.output_item.done", item=dict(type="function_call", call_id="c2", name="find", arguments="not-json")),
+        dict(
+            type="response.done",
+            response=dict(
+                status="completed",
+                usage=dict(
+                    input_tokens_details=dict(text_tokens=34, audio_tokens=21),
+                    output_tokens_details=dict(text_tokens=20, audio_tokens=70),
+                ),
+            ),
+        ),
+    ]
+
+    async def run():
+        b = QwenAudioRealtimeBackend(api_key="k")
+        b._ws = Mock(recv=AsyncMock(side_effect=[json.dumps(m) for m in messages]))
+        events = b.events()
+        out = []
+        for _ in range(11):
+            out.append(await anext(events))
+        await events.aclose()
+        return out
+
+    out = asyncio.run(run())
+    assert out[0] == LiveEvent("activity", active=True)
+    assert out[1] == LiveEvent("transcript_in", text="你好")
+    assert out[2] == LiveEvent("transcript_in", text="世界")
+    assert out[3] == LiveEvent("transcript_in", text="你好世界。", final=True)
+    assert out[4] == LiveEvent("activity", active=False)
+    assert out[5] == LiveEvent("transcript_out", text="答")
+    assert out[6] == LiveEvent("audio_out", audio=b"\x01\x02\x03")
+    assert out[7] == LiveEvent("tool_call", call_id="c1", name="say", args={"text": "hi"})
+    assert out[8] == LiveEvent("tool_call", call_id="c2", name="find", args={"_raw": "not-json"})
+    assert out[9] == LiveEvent("usage", usage=Usage(in_text=34, in_audio=21, out_text=20, out_audio=70))
+    assert out[10] == LiveEvent("turn_complete")
+
+
+def test_qwen_audio_events_error_interrupt_and_text_mode():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    messages = [
+        dict(type="conversation.item.input_audio_transcription.failed", error=dict(message="asr down")),
+        dict(type="error", error=dict(code="InvalidParameter", message="bad voice")),
+        dict(type="response.done", response=dict(status="cancelled")),
+        dict(type="response.done", response=dict(status="failed", status_details=dict(reason="boom"))),
+        dict(type="response.text.delta", delta="ignored-in-audio"),
+    ]
+
+    async def run():
+        b = QwenAudioRealtimeBackend(api_key="k", speak=True)
+        b._ws = Mock(recv=AsyncMock(side_effect=[json.dumps(m) for m in messages]))
+        events = b.events()
+        out = []
+        for _ in range(5):
+            out.append(await anext(events))
+        await events.aclose()
+        return out
+
+    out = asyncio.run(run())
+    assert out[0] == LiveEvent("error", text="asr down")
+    assert out[1] == LiveEvent("error", text="InvalidParameter: bad voice")
+    assert out[2] == LiveEvent("interrupted")
+    assert out[3] == LiveEvent("turn_complete")
+    assert out[4] == LiveEvent("error", text="response failed: boom")
+
+    async def text_mode():
+        b = QwenAudioRealtimeBackend(api_key="k", speak=False)
+        b._ws = Mock(
+            recv=AsyncMock(side_effect=[json.dumps(dict(type="response.text.delta", delta="hi"))])
+        )
+        events = b.events()
+        ev = await anext(events)
+        await events.aclose()
+        return ev
+
+    assert asyncio.run(text_mode()) == LiveEvent("transcript_out", text="hi")
+
+
+def test_qwen_audio_agent_is_audio_only_and_propagates_speak():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    async def run():
+        session = Mock()
+        session.clock.now.return_value = 0.0
+        backend = QwenAudioRealtimeBackend(api_key="k", speak=False)
+        backend.connect = AsyncMock()
+
+        async def events():
+            await asyncio.Event().wait()
+            yield LiveEvent("closed")
+
+        backend.events = events
+        backend.close = AsyncMock()
+        agent = LiveAgent(session, backend, None, None, speak=True)
+        await agent.start()
+        assert backend.speak is True
+        assert len(agent.loops) == 2  # events and audio; no screen-frame pump
+        prompt, tools = backend.connect.await_args.args
+        assert "cannot see the screen directly" in prompt
+        assert {t.name for t in tools} == {"act", "find", "check", "say", "task", "draw"}
+        await agent.close()
+
+    asyncio.run(run())

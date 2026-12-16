@@ -1,5 +1,10 @@
-"""Qwen Omni realtime backend (Alibaba Model Studio, qwen3.8-omni-flash-realtime).
+"""Qwen realtime backends (Alibaba Model Studio).
 
+Qwen Audio Realtime 3.x (`qwen-audio-3.1-realtime-flash`,
+`qwen-audio-3.1-realtime-plus`) is implemented in `qwen_audio.py` and
+selected with `qwen-audio:<model>` (or `qwen:qwen-audio-...`).
+
+Qwen Omni realtime (Alibaba Model Studio, qwen3.8-omni-flash-realtime) is
 EXPERIMENTAL and UNTESTED against the live API: no DashScope key was
 available when this was written. The app never offers or starts it; only the
 CLI can select it with `live_provider = "qwen:..."`.
@@ -68,7 +73,16 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
         return True
 
 
-def create(model: str, config, **kw) -> QwenOmniBackend:
+def create(model: str, config, **kw) -> OpenAIRealtimeBackend:
+    if model.startswith("qwen-audio"):
+        from .qwen_audio import QwenAudioRealtimeBackend
+
+        return QwenAudioRealtimeBackend(
+            model,
+            api_key=config.api_key("dashscope"),
+            base_url=config.base_url("dashscope") or DEFAULT_BASE_URL,
+            **kw,
+        )
     return QwenOmniBackend(
         model or "qwen3.8-omni-flash-realtime",
         api_key=config.api_key("dashscope"),

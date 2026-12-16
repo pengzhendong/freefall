@@ -53,6 +53,11 @@ Tools:
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
+LIVE_AUDIO_PROMPT = LIVE_PROMPT.replace(
+    "You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).",
+    "You hear the user live. You cannot see the screen directly; use find and check when you need to know what is on it.",
+)
+
 TOOLS = [
     ToolSpec(
         "act",
@@ -274,13 +279,17 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        if hasattr(self.backend, "speak"):
+            self.backend.speak = self.speak
+        sees_screen = getattr(self.backend, "sees_screen", True)
+        await self.backend.connect(LIVE_PROMPT if sees_screen else LIVE_AUDIO_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
         ]
+        if sees_screen:
+            self.loops.append(asyncio.create_task(self._frames()))
 
     async def close(self) -> None:
         self.closed = True
@@ -452,6 +461,7 @@ class LiveAgent:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
+            await s.emit("error", code="live_error", message=ev.text[:300])
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:
