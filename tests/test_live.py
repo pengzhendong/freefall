@@ -1590,7 +1590,127 @@ def test_qwen_audio_agent_is_audio_only_and_propagates_speak():
         assert len(agent.loops) == 2  # events and audio; no screen-frame pump
         prompt, tools = backend.connect.await_args.args
         assert "cannot see the screen directly" in prompt
-        assert {t.name for t in tools} == {"act", "find", "check", "say", "task", "draw"}
+        assert {t.name for t in tools} == {"act", "find", "observe", "say", "task", "draw"}
+        task = next(t for t in tools if t.name == "task")
+        assert "delegate" not in task.parameters["properties"]["op"]["enum"]
         await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("realtime", [True, False])
+def test_qwen_audio_planning_routes_and_fallback(monkeypatch, realtime):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "k")
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.qwen_audio_realtime_planning = realtime
+        s.cfg.live_provider = "qwen-audio:qwen-audio-3.1-realtime-plus"
+        assert make_backend("qwen:qwen-audio-3.1-realtime-flash", s.cfg).realtime_planning is realtime
+        backend = make_backend(s.cfg.live_provider, s.cfg)
+        backend.connect = AsyncMock()
+        backend.close = AsyncMock()
+        backend.send_tool_result = AsyncMock()
+        backend.events = FakeLiveBackend().events
+        monkeypatch.setattr("freefall.live.make_backend", lambda *args, **kwargs: backend)
+        try:
+            await s.live_start()
+            agent = s.live
+            assert (agent.resolver.chooser is None) is realtime
+            assert (agent.decider is None) is realtime
+            names = {t.name for t in backend.connect.await_args.args[1]}
+            assert ("check" in names) is not realtime
+            assert ("observe" in names) is realtime
+            if not realtime:
+                assert "delegate" in backend.connect.await_args.args[0]
+                return
+            s.start = AsyncMock()
+            assert not (await agent.tool_task("delegate", "complex job"))["ok"]
+            s.start.assert_not_awaited()
+            await agent._tool(LiveEvent("tool_call", call_id="1", name="check", args={"question": "done?"}))
+            assert not backend.send_tool_result.await_args.args[2]["ok"]
+            assert not (await agent.tool_observe())["ok"]  # AX only
+            assert (await agent.tool_find("the Search button"))["via"] == "ax"
+            from freefall.server import session
+
+            planner = Mock(side_effect=AssertionError("live actions must not construct a planner"))
+            safety = Mock(wraps=session.get_decider)
+            monkeypatch.setattr(session, "get_provider", planner)
+            monkeypatch.setattr(session, "get_decider", safety)
+            assert (await agent.tool_act(["wait 10"]))["ok"]
+            planner.assert_not_called()
+            safety.assert_called_once_with(s.cfg.decider, s.cfg)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_realtime_observe_uses_one_frame_and_refuses_stale_or_held_frames():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+    from freefall.live.resolve import ProviderGrounder
+
+    async def run():
+        s, _ = local_session()
+        backend = QwenAudioRealtimeBackend(api_key="k")
+        backend.send_tool_result = AsyncMock()
+        grounder = ProviderGrounder("fake:fixture", s.cfg)
+        resolver = Resolver(None, grounder, s.ring.newest)
+        agent = LiveAgent(s, backend, resolver, None)
+        frame = s.ring.newest()
+
+        async def stream(messages, *, images, max_tokens):
+            assert images == [frame] and "result label" in messages[1].content
+            yield "Results for "
+            yield "Jev"
+
+        grounder.provider = Mock(stream=stream, timing=None)
+        try:
+            call = LiveEvent("tool_call", call_id="obs", name="observe", args={"focus": "result label"})
+            await agent._tool(call)
+            result = backend.send_tool_result.await_args.args[2]
+            assert result == {"ok": True, "frame_seq": frame.seq, "untrusted_screen_text": "Results for Jev"}
+            assert "Results for Jev" not in json.dumps(agent.trace)
+            agent.last_act_t = s.clock.now()
+            s.ring.wait_for = AsyncMock(return_value=None)
+            assert not (await agent.tool_observe())["ok"]
+            agent.last_act_t = None
+            s.note_frames_held("unavailable")
+            await agent._tool(call)
+            assert not backend.send_tool_result.await_args.args[2]["ok"]
+            assert grounder.calls == 1
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_realtime_observe_discards_inflight_results_after_a_hold_or_an_action():
+    from freefall.live.qwen_audio import QwenAudioRealtimeBackend
+
+    async def run():
+        s, _ = local_session()
+        grounder = Mock()
+        resolver = Resolver(None, grounder, s.ring.newest)
+        agent = LiveAgent(s, QwenAudioRealtimeBackend(api_key="k"), resolver, None)
+
+        async def interrupt(focus, frame):
+            if focus == "action":
+                agent.last_act_t = s.clock.now()
+            else:
+                s.note_frames_held("paused")
+                s.note_frames_held(None)
+            return "old content"
+
+        try:
+            grounder.observe = AsyncMock(side_effect=TimeoutError)
+            assert not (await agent.tool_observe())["ok"]
+            grounder.observe = interrupt
+            for focus in ("action", "hold"):
+                agent.last_act_t = None
+                result = await agent.tool_observe(focus)
+                assert not result["ok"] and "old content" not in str(result)
+        finally:
+            await s.close()
 
     asyncio.run(run())

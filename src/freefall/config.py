@@ -108,6 +108,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
+        "qwen_audio_realtime_planning",
         "grounder",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
@@ -267,6 +268,7 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    qwen_audio_realtime_planning: bool = True  # False restores Live check and planner delegation
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

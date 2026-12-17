@@ -69,7 +69,9 @@ class QwenAudioRealtimeBackend(OpenAIRealtimeBackend):
         speak: bool = False,
         voice: str | None = None,
         language: str | None = None,
+        realtime_planning: bool = True,
     ):
+        self.realtime_planning = realtime_planning
         super().__init__(
             model,
             api_key=api_key,
@@ -265,5 +267,6 @@ def create(model: str, config, **kw) -> QwenAudioRealtimeBackend:
         api_key=config.api_key("dashscope"),
         base_url=config.base_url("dashscope") or DEFAULT_BASE_URL,
         language=language,
+        realtime_planning=config.qwen_audio_realtime_planning,
         **kw,
     )

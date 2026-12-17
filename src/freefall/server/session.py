@@ -974,7 +974,7 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(self, provider=None, decider=None, planning=False, model=None, *, realtime_action=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
@@ -985,6 +985,9 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        # Live already supplied the commands. Skip only the planner, never the gate's decider.
+        if realtime_action:
+            model = NoModel()
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
@@ -1473,9 +1476,17 @@ class Session:
                     except Exception:
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
-                decider = get_decider(cfg.decider, cfg)
+                # Realtime handles task decisions. The action safety gate in live_act is independent.
+                realtime = getattr(backend, "realtime_planning", False) is True
+                decider = None if realtime else get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+
+                def visible_frame():
+                    frame = self.ring.newest()
+                    return frame if self.frame_hold(frame) is None else None
+
+                frame = visible_frame if realtime else self.ring.newest
+                resolver = Resolver(ax, grounder, frame, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
                 await agent.start()
                 break
@@ -1589,6 +1600,8 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
+                if getattr(self.live, "realtime_planning", False) is True:
+                    return await self.brain(realtime_action=True).raw(lines)
                 return await self.brain().raw(lines)
             finally:
                 await self.label("Listening")

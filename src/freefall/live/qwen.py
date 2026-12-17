@@ -79,6 +79,7 @@ def create(model: str, config, **kw) -> OpenAIRealtimeBackend:
 
         return QwenAudioRealtimeBackend(
             model,
+            realtime_planning=config.qwen_audio_realtime_planning,
             api_key=config.api_key("dashscope"),
             base_url=config.base_url("dashscope") or DEFAULT_BASE_URL,
             **kw,
