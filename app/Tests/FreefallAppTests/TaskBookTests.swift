@@ -96,3 +96,18 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(!tasks.contains { $0.id == "stale" })
     #expect(tasks.contains { $0.title == "B" && $0.state == "active" })
 }
+
+@Test func staleActiveRunsAreClosedWhenANewSessionConnects() {
+    let start = Date(timeIntervalSince1970: 1000)
+    let now = Date(timeIntervalSince1970: 2000)
+    var tasks = [
+        TaskRecord(id: "old", run: "old/1", title: "Old", state: "active", started: start, mode: "background"),
+        TaskRecord(id: "legacy", title: "Legacy", state: "queued", started: start, mode: "background"),
+        TaskRecord(id: "current", run: "new/1", title: "Current", state: "active", started: start, mode: "background"),
+    ]
+    TaskBook.closeStale(&tasks, session: "new", now: now)
+    #expect(tasks[0].state == "stopped" && tasks[0].ended == now)
+    #expect(tasks[1].state == "stopped" && tasks[1].ended == now)
+    #expect(tasks[2].state == "active" && tasks[2].ended == nil)
+    #expect(TaskBook.activeIndex(session: "new", in: tasks) == 2)
+}

@@ -89,6 +89,19 @@ enum TaskBook {
         return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
     }
 
+    /// Stops unfinished runs left by an earlier brain session (the brain or app
+    /// quit mid-task). A restarted brain cannot resume or end them, so without
+    /// this they would keep showing as running forever.
+    static func closeStale(_ tasks: inout [TaskRecord], session: String?, now: Date = Date()) {
+        guard let session, !session.isEmpty else { return }
+        let prefix = run(session: session, task: "")
+        for i in tasks.indices where tasks[i].state == "active" || tasks[i].state == "queued" {
+            if let r = tasks[i].run, r.hasPrefix(prefix) { continue }
+            tasks[i].state = "stopped"
+            if tasks[i].ended == nil { tasks[i].ended = now }
+        }
+    }
+
     /// Records a finished command as a step of the active task, matching
     /// command ids within that record only.
     static func record(_ step: Step, session: String?, in tasks: inout [TaskRecord]) {
@@ -728,7 +741,9 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? {
+        TaskBook.activeIndex(session: brainSession, in: tasks).map { tasks[$0] }
+    }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -947,6 +962,8 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .connected
             self.brainSession = created.session
+            TaskBook.closeStale(&self.tasks, session: created.session)
+            HistoryStore.save(self.tasks, session: created.session)
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
             // An older brain reports its planner and checker but not `stt`:
