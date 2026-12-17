@@ -1487,7 +1487,7 @@ class Session:
 
                 frame = visible_frame if realtime else self.ring.newest
                 resolver = Resolver(ax, grounder, frame, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(self, backend, resolver, decider, speak=speak, language=cfg.stt_language)
                 await agent.start()
                 break
             except Exception as exc:

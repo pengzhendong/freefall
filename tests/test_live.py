@@ -1605,6 +1605,7 @@ def test_qwen_audio_planning_routes_and_fallback(monkeypatch, realtime):
     async def run():
         s, _ = local_session()
         s.cfg.qwen_audio_realtime_planning = realtime
+        s.cfg.stt_language = "zh-CN"
         s.cfg.live_provider = "qwen-audio:qwen-audio-3.1-realtime-plus"
         assert make_backend("qwen:qwen-audio-3.1-realtime-flash", s.cfg).realtime_planning is realtime
         backend = make_backend(s.cfg.live_provider, s.cfg)
@@ -1618,12 +1619,15 @@ def test_qwen_audio_planning_routes_and_fallback(monkeypatch, realtime):
             agent = s.live
             assert (agent.resolver.chooser is None) is realtime
             assert (agent.decider is None) is realtime
+            prompt = backend.connect.await_args.args[0]
+            assert "The user speaks Chinese. Always speak and write in Chinese" in prompt
             names = {t.name for t in backend.connect.await_args.args[1]}
             assert ("check" in names) is not realtime
             assert ("observe" in names) is realtime
             if not realtime:
-                assert "delegate" in backend.connect.await_args.args[0]
+                assert "delegate" in prompt
                 return
+            assert "Act with tools as soon as the request is clear" in prompt
             s.start = AsyncMock()
             assert not (await agent.tool_task("delegate", "complex job"))["ok"]
             s.start.assert_not_awaited()
