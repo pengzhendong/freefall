@@ -105,6 +105,7 @@ import Testing
 
     @Test func userRunBrainGetsNoKeys() {
         let b = BrainProcess()
+        b.isFreefallBrain = { _, _ in true }  // a Freefall brain someone else started
         b.logURL = scratchLog("foreign")
         let port = freePort()
         let fd = foreignListener(port: port)
@@ -118,6 +119,116 @@ import Testing
         #expect(ensure(b, url: "wss://brain.example.com/v1/session", spec: "openrouter:x/y",
                        keys: { asked = true; return [:] }) == .alreadyRunning)
         #expect(!asked && b.process == nil)
+    }
+
+    // MARK: Only a real Freefall brain on the port
+
+    /// A port whose next one is free too, for the moved-brain tests.
+    func freePortPair() -> Int {
+        for _ in 0..<40 {
+            let p = Int.random(in: 20000...40000)
+            if !BrainProcess.listening(host: "127.0.0.1", port: p), !BrainProcess.listening(host: "127.0.0.1", port: p + 1) {
+                return p
+            }
+        }
+        return 28765
+    }
+
+    @Test func theNextFreePortIsTheFirstFreeOneAfterTheURLsPort() {
+        #expect(BrainProcess.nextFreePort(after: 8765, count: 10) { _ in true } == 8766)
+        #expect(BrainProcess.nextFreePort(after: 8765, count: 10) { $0 >= 8770 } == 8770)
+        #expect(BrainProcess.nextFreePort(after: 8765, count: 10) { $0 == 8776 } == nil, "never past the tenth")
+        #expect(BrainProcess.nextFreePort(after: 65535, count: 10) { _ in true } == nil)
+        #expect(BrainProcess.fallbackPorts == 10)
+        let why = BrainLaunch.portsTakenMessage(port: 8765, count: 10)
+        #expect(why.contains("Port 8765 and the next 10") && why.contains("lsof -nP -iTCP:8765") && why.contains("Settings > Brain"))
+    }
+
+    @Test func aPlainListenerOrNothingIsNotAFreefallBrain() {
+        let port = freePort()
+        #expect(!BrainProcess.probe(host: "127.0.0.1", port: port), "nothing listens")
+        let fd = foreignListener(port: port)
+        defer { close(fd) }
+        let start = Date()
+        #expect(!BrainProcess.probe(host: "127.0.0.1", port: port), "accepts TCP, never answers the WebSocket")
+        #expect(Date().timeIntervalSince(start) < 2.5, "the check is capped")
+    }
+
+    @Test func anotherProgramOnThePortIsNotUsedAndAllPortsTakenSaysSo() {
+        let b = BrainProcess()
+        b.logURL = scratchLog("taken")
+        b.install = BrainLaunch.Install(python: "/nonexistent/python", root: "/nonexistent")
+        b.bundlePath = "/nonexistent/app/build/Freefall.app"
+        b.isFreefallBrain = { _, _ in false }
+        let port = freePortPair()
+        let fd = foreignListener(port: port)
+        defer { close(fd) }
+        // Not a Freefall brain: never .alreadyRunning; ours is started next to
+        // it (here the brain is not installed, so the start says so).
+        #expect(ensure(b, port: port, spec: "fake:demo", keys: { [:] }) == .failed(BrainLaunch.notInstalledMessage))
+        #expect(b.lastCommand == nil)
+    }
+
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func aProgramOnThePortMovesOurBrainToTheNextPort() throws {
+        let b = repoBrain("moved")
+        let port = freePortPair()
+        let fd = foreignListener(port: port)  // Docker Desktop on the brain's port (public #1048)
+        defer { close(fd) }
+        var asked = 0
+        let url = "ws://127.0.0.1:\(port)/v1/session"
+        #expect(ensure(b, url: url, spec: "fake:demo", keys: { asked += 1; return [:] }) == .started, "log: \(b.logTail())")
+        #expect(b.listeningPort == port + 1)
+        #expect(asked == 1, "our own brain gets its keys")
+        // The session goes to where our brain listens, with our proof.
+        let asked8765 = try #require(URL(string: url))
+        let own = try #require(b.ownerConnection(for: asked8765))
+        #expect(own.url.absoluteString == "ws://127.0.0.1:\(port + 1)/v1/session")
+        #expect(b.movedNote?.contains("Port \(port) is used by another program") == true)
+        #expect(b.movedNote?.contains("listens on \(port + 1)") == true)
+        // Our brain answers the check; the other program never did.
+        #expect(BrainProcess.probe(host: "127.0.0.1", port: port + 1))
+        #expect(!BrainProcess.probe(host: "127.0.0.1", port: port))
+        // Asked again for the same URL: the same brain, not a third port.
+        let pid = b.process?.processIdentifier
+        #expect(ensure(b, url: url, spec: "fake:demo", keys: { [:] }) == .started)
+        #expect(b.process?.processIdentifier == pid && b.listeningPort == port + 1)
+        b.stop()
+        #expect(b.listeningPort == nil && b.movedNote == nil)
+    }
+
+    /// The user picks another port in Settings > Brain while our brain runs
+    /// on the port it moved to: that brain is not the one for the new URL
+    /// (no owner token there), so it stops and ours starts on the new port.
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func aNewBrainPortWhileOurMovedBrainRunsStartsItThere() throws {
+        let b = repoBrain("moved-then-port")
+        let port = freePortPair()
+        let fd = foreignListener(port: port)
+        defer { close(fd) }
+        #expect(ensure(b, url: "ws://127.0.0.1:\(port)/v1/session", spec: "fake:demo", keys: { [:] }) == .started,
+                "log: \(b.logTail())")
+        #expect(b.listeningPort == port + 1)
+        var other = freePort()
+        while other == port || other == port + 1 { other = freePort() }
+        let newURL = "ws://127.0.0.1:\(other)/v1/session"
+        #expect(ensure(b, url: newURL, spec: "fake:demo", keys: { [:] }) == .started, "log: \(b.logTail())")
+        #expect(b.listeningPort == other)
+        let asked = try #require(URL(string: newURL))
+        let own = try #require(b.ownerConnection(for: asked))
+        #expect(own.url.absoluteString == newURL)
+        #expect(b.movedNote == nil)
+        b.stop()
+    }
+
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func aFreefallBrainSomeoneElseStartedIsRecognisedAndGetsNoKeys() {
+        let theirs = repoBrain("theirs")
+        let port = freePort()
+        #expect(theirs.start(host: "127.0.0.1", port: port, providerSpec: "fake:demo", keys: [:]) == .started)
+        defer { theirs.stop() }
+        #expect(BrainProcess.probe(host: "127.0.0.1", port: port))
+        let b = repoBrain("ours")
+        var asked = false
+        #expect(ensure(b, port: port, spec: "fake:demo", keys: { asked = true; return [:] }) == .alreadyRunning)
+        #expect(!asked && !b.running)
     }
 
     @Test(.enabled(if: BrainProcessTests.hasVenv)) func startsTheRepoBrainAndStopsIt() {
@@ -165,6 +276,13 @@ import Testing
         let token = try #require(b.ownerToken(for: ours))
         #expect(token.count == 64)
         #expect(b.ownerToken(for: try #require(URL(string: "ws://localhost:\(port)/v1/session"))) == token)
+        // The session goes to the literal address the brain bound, never a
+        // name that could resolve to another listener (such as one on [::1]).
+        let named = try #require(URL(string: "ws://localhost:\(port)/v1/session"))
+        let own = try #require(b.ownerConnection(for: named))
+        #expect(own.url.absoluteString == "ws://127.0.0.1:\(port)/v1/session" && own.token == token)
+        let remote = try #require(URL(string: "ws://brain.example.com:\(port)/v1/session"))
+        #expect(b.ownerConnection(for: remote) == nil)
         // Never for a remote brain or another port, never in argv or the log.
         #expect(b.ownerToken(for: try #require(URL(string: "ws://brain.example.com:\(port)/v1/session"))) == nil)
         #expect(b.ownerToken(for: try #require(URL(string: "ws://127.0.0.1:\(port + 1)/v1/session"))) == nil)

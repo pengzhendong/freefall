@@ -2,12 +2,14 @@
 PY := .venv/bin/python
 CLI := $(PY) -m freefall.cli
 
-.PHONY: app app-debug app-stable brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
+.PHONY: app app-debug app-stable app-adhoc forget-signing brain-only open brain doctor demo dmg dmg-check test test-python test-swift clean help
 
 help:
-	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh)"
+	@echo "make app         Python brain + Freefall.app in one go (scripts/install.sh), signed with a"
+	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
 	@echo "make app-debug   same, with a faster debug build of the app"
-	@echo "make app-stable  same, signed with a local identity so rebuilds keep macOS permissions"
+	@echo "make app-adhoc   same as make app, ad-hoc signed (permissions drop on each rebuild)"
+	@echo "make forget-signing  delete the local signing identity make app created (its own keychain)"
 	@echo "make open        open app/build/Freefall.app"
 	@echo "make doctor      check permissions, keys and models, with fixes in plain words"
 	@echo "make demo        safe dry run in the terminal with the scripted demo model (no key)"
@@ -25,13 +27,23 @@ help:
 	@echo "make clean       remove .venv and build output"
 
 app:
-	scripts/install.sh
+	FREEFALL_SIGNING=stable scripts/install.sh
 
 app-debug:
-	scripts/install.sh --debug
+	FREEFALL_SIGNING=stable scripts/install.sh --debug
 
-app-stable:
-	FREEFALL_LOCAL_SIGN=1 scripts/install.sh
+# The old name: make app is stable now (public #831).
+app-stable: app
+
+app-adhoc:
+	FREEFALL_SIGNING=adhoc scripts/install.sh
+
+# Removes only what app/scripts/local-identity.sh made. macOS then asks for
+# the permissions again after the next build.
+forget-signing:
+	-security delete-keychain "$(HOME)/Library/Keychains/freefall-signing.keychain-db"
+	rm -f "$(HOME)/Library/Application Support/Freefall/signing-keychain.pass"
+	@echo "Removed the local signing identity. The next make app creates a new one, or use make app-adhoc."
 
 brain-only:
 	scripts/install.sh --brain
@@ -252,7 +264,7 @@ ci-swift: ci-swift-lint
 
 ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-# Secrets anywhere in the git history (.gitleaksignore lists the one reviewed false positive).
+# Secrets anywhere in the git history (.gitleaksignore lists the reviewed false positives).
 ci-secrets: tools-gitleaks
 	$(TOOLS_BIN)/gitleaks detect --source . --no-banner --redact --exit-code 1
 

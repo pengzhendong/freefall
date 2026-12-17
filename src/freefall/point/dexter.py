@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw
 
+from ..config import ws_proxy
 from . import wire
 from .gestures import Lane, classify, presses_twice, to_px
 from .wire import Rect
@@ -228,7 +229,9 @@ class DexterPointer:
             compression=None,
             max_size=1 << 20,
             open_timeout=OPEN_TIMEOUT_S,
-            proxy=None,
+            # Direct on loopback; a remote server goes through the system
+            # proxy, as the other WebSocket lanes do.
+            proxy=ws_proxy(self.url),
         )
 
     @staticmethod

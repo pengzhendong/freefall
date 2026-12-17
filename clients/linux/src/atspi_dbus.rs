@@ -5,7 +5,6 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -13,7 +12,7 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{NodeInfo, ObjRef, Source};
+use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -172,16 +171,13 @@ impl Source for DbusSource {
         if actions.is_empty() {
             return Err("bad_command: the element has no action".into());
         }
-        let names: HashMap<String, i32> = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| (a.0.to_lowercase(), i as i32))
-            .collect();
+        // GetActions lists the names in the desktop's language; GetName(i)
+        // is the untranslated one that `preferred` holds (#1142).
+        let localized: Vec<String> = actions.iter().map(|a| a.0.clone()).collect();
+        let untranslated = |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetName", &(i,)).ok() };
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
-        let index = preferred
-            .iter()
-            .find_map(|p| names.get(*p).copied())
+        let index = press_action_index(actions.len(), &localized, untranslated, preferred)
             .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {

@@ -38,6 +38,7 @@ enum Connect {
             cfg.pointerTolerance = tol
         }
         cfg.speakLive = args.flags.contains("speak")
+        cfg.sendsMicrophone = false  // this client never opens the microphone (public #1182)
         // --tts system|openai|off: speak `say` lines (off by default here).
         switch args.options["tts"] {
         case nil, "off": break
@@ -63,13 +64,14 @@ enum Connect {
                 : "capture: Private mode, only \(args.app ?? "?")'s windows")
         }
         s.events.connected = { c in
-            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?")")
+            log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?") stt=\(c.stt ?? "?")")
             if let text = args.options["text"] {
                 // Give capture a moment so the brain has a frame to plan on.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { log("input.text.append \"\(text)\""); s.sendText(text) }
             }
             if args.flags.contains("live") || args.options["live-provider"] != nil {
                 log("live.start \(args.options["live-provider"] ?? "(brain default)")")
+                log("live: this client sends no microphone audio, so Live sees the screen but does not hear you; to talk to Live, use Live in the app's popover")
                 s.startLive(provider: args.options["live-provider"])
             }
         }

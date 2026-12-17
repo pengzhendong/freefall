@@ -19,8 +19,10 @@ from freefall.brain import loop
 from freefall.brain.loop import TARGET_NOT_IN_FRONT, sends_keys
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
+from freefall.elements import parse_table
 
 from brain_host import as_brain_host
+from test_elements import FIELD, payload
 from test_stop_before_send import build, dispatch
 
 TARGET, TERMINAL, OTHER = 100, 200, 300
@@ -92,6 +94,10 @@ def cli_brain(front, *, switch_to=TERMINAL, answer=True, risk=4, click_brings=No
         return answers.pop(0) if answers is not None else answer
 
     brain, gate, sink, ks = build(risk=risk, confirm=confirm)
+    # The field the click lands on is a real search field (the Mac client
+    # reports the AXSearchField subrole as its role): its Return searches and
+    # does not ask by itself, so these tests see only the refocus prompts.
+    brain.table = parse_table(payload(dict(FIELD, role="AXSearchField")))
     brain.front_app = front
     sent_front: list[int | None] = []
     execute = sink.execute

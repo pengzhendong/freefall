@@ -2,6 +2,7 @@
 
 import base64
 import math
+import os
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -14,6 +15,7 @@ from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
+from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
@@ -34,6 +36,27 @@ def target(cmd, frame):
 
 
 CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
+
+# Windows Drive types one character per SendInput call with a 15 ms pause
+# (keys.rs TYPE_GAP_MS, public #939, #1129): 1,000 characters take about 15 s,
+# inside the 30 s the brain waits for a command. A longer line is refused here
+# before it gets a command id, and the model is told to split it.
+WINDOWS_DRIVE_TYPE_CHARS = 1_000
+
+
+def type_too_long(cmd: Command, mode: str, platform: str | None) -> str | None:
+    """The refusal for a Windows Drive `type` line over
+    WINDOWS_DRIVE_TYPE_CHARS characters, else None."""
+    if cmd.verb != "type" or mode != "drive" or resolve_platform(platform) != "windows":
+        return None
+    n = len(cmd.args.get("text", ""))
+    if n <= WINDOWS_DRIVE_TYPE_CHARS:
+        return None
+    return (
+        f"type of {n} characters refused: Windows Drive types at most {WINDOWS_DRIVE_TYPE_CHARS} "
+        f"characters in one type line. Nothing was typed. Split the text into type lines of at most "
+        f"{WINDOWS_DRIVE_TYPE_CHARS} characters each."
+    )
 
 
 def crop_png(frame, a):
@@ -209,10 +232,22 @@ class MissingKey(ValueError):
     The message leads with "No key for <provider>." so it survives the Mac
     overlay's 40 characters."""
 
-    def __init__(self, vendor: str, env: str):
+    def __init__(self, vendor: str, env: str, platform: str | None = None):
+        """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
-        super().__init__(f"No key for {name}. Add it in Settings > Models, or set {env}.")
+        if os.environ.get("FREEFALL_APP_KEYS") is not None:
+            # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
+            # inherited keys from it: a variable would never reach it.
+            super().__init__(f"No key for {name}. Paste it in Settings > Models.")
+        elif platform == "windows":
+            # The Windows client has no settings screen. The brain keeps the
+            # user's environment, and setx keeps the key for every later start.
+            super().__init__(f"No key for {name}. Run setx {env} <your key> in a terminal, then start Freefall again.")
+        elif platform == "linux":
+            super().__init__(f"No key for {name}. Run export {env}=<your key>, then start Freefall from that terminal.")
+        else:
+            super().__init__(f"No key for {name}. Add it in Settings > Models, or export {env}=<your key>.")
 
 
 SCRIPTED_VENDORS = {"fake"}
@@ -233,6 +268,7 @@ class WireSink(Executor):
         # The brain's stop check (SessionBrain sets it): asked again after the
         # last await before a line is posted.
         self.stopping = lambda: False
+        self.releasing = lambda: False
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -286,6 +322,10 @@ class WireSink(Executor):
         if self.stopping():
             # A stop or interrupt landed while the label went out: post nothing.
             return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
+        if cmd.verb != "release" and not self.releasing() and s.frame_hold(frame) is not None:
+            # A hold can arrive during the gate, confirmation or label. Even
+            # after recovery this line still belongs to its pre-hold frame.
+            return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -375,6 +415,7 @@ class SessionBrain(Brain):
         super().__init__(*args, **kwargs)
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
+            self.executor.releasing = lambda: self._releasing
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -386,6 +427,32 @@ class SessionBrain(Brain):
         """The target app when the session has one (input goes only there),
         else the app the client reports in front."""
         return self.executor.s.target_app or self.frontmost_app()
+
+    def clicks_keep_app(self):
+        """Keys go to the target's process whatever a click hits: Background
+        mode with a target app, or Private capture (Drive posts keys to the
+        target's pid there). In Drive with Screen capture, or without a
+        target, keys follow the app in front or the app last pointed at, and a
+        click on a covered part of a window moves them."""
+        s = self.executor.s
+        return bool(s.target_app) and (s.mode == "background" or bool(s.private_capture))
+
+    async def front_bundle(self):
+        """The bundle id the client reports for the app input goes to
+        (client.state `frontmost_bundle`: in Private mode the target's, only
+        while it is in front). Trusted only from a report whose focus was read
+        after the last command this session sent finished (`after_cmd` is that
+        command): an older one may name Notes while a scroll since sent keys
+        to Slack (a move or scroll does not mark focus as moved). No report
+        that fresh: None, and Return asks."""
+        s = self.executor.s
+        bundle = s.state.get("frontmost_bundle")
+        if not isinstance(bundle, str) or len(bundle) > 255 or self.client_focus() is None:
+            return None
+        focus = s.state.get("ax_focus")
+        if not isinstance(focus, dict) or _cmd_serial(focus.get("after_cmd")) != s.serial:
+            return None
+        return bundle
 
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)
@@ -445,6 +512,8 @@ class SessionBrain(Brain):
             return  # over a limit or not drawable on this client: no command id, the run goes on
         if self.skips_past_stroke_limit(cmd, timing, assessment):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
+        if self.refuses_long_type(cmd, timing, assessment):
+            return  # too long for Windows Drive: no command id, the model splits it next turn
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
         s.serial += 1
@@ -507,11 +576,49 @@ class SessionBrain(Brain):
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
 
+    def refuses_long_type(self, cmd, timing, assessment) -> bool:
+        """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused
+        before it gets a command id or reaches the gate. The rest of the turn
+        is skipped (a Return after it must not submit half a text) and the
+        model is told to split the line; refused too often in a row, the task
+        stops, as for a client refusal."""
+        s = self.executor.s
+        why = type_too_long(cmd, s.mode, s.platform)
+        if why is None:
+            return False
+        self._not_run(cmd)
+        if assessment is not None:
+            assessment.cancel()
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["type_too_long"] = True
+        self.confirmed.append(f"type ({len(cmd.args['text'])} characters) (refused: too long for Windows Drive)")
+        self.print(f"  REFUSED type of {len(cmd.args['text'])} characters: over {WINDOWS_DRIVE_TYPE_CHARS}")
+        self._log("type_too_long", chars=len(cmd.args["text"]))
+        self._finish_timing(timing)
+        self._done_summary = None
+        self._refused_turn = True
+        self.interrupt("command rejected")
+        if self._recoveries < MAX_RECOVERIES:
+            self._recoveries += 1
+            self.feedback.append(why)
+        else:
+            self.killswitch.trigger("command failed or denied")
+        return True
+
     async def report(self, timing):
+        cmd_id = timing.extra.get("cmd_id")
+        if cmd_id is None:
+            # Refused in the brain before it got a command id (a system
+            # shortcut in Background mode, guide mode, a drawing past its
+            # limit): the client never ran it, so there is nothing to time.
+            # Outside dry-run such a line still gets an app-response watcher,
+            # and report_updates used to crash the task here (public #1226).
+            return
         c = timing.clocks()
         await self.executor.s.emit(
             "clock.report",
-            cmd_id=timing.extra["cmd_id"],
+            cmd_id=cmd_id,
             obs=c["observation"],
             net=c["transport"],
             inf=c["inference"],
@@ -545,14 +652,28 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+        # The table read for this frame, as a planner turn waits for it
+        # (BrainLoop._turn): the client sends it just after the frame.
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
+        # Keys an earlier act holds down turn these lines into chords, as in a turn.
+        self._planned_held = set(self.gate.held)
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
+                    if self.elements:
+                        # The gate names what a pixel click lands on from this
+                        # table (`_plan`, then the name and dialog floors). A
+                        # direct command has no task words for the offline
+                        # decider to score, so without it a click on Send ran
+                        # as an ordinary click (public #1573). Each line reads
+                        # the table for the newest frame: an earlier line of
+                        # the batch may have opened a dialog.
+                        newest = self.ring.newest() or frame
+                        self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra

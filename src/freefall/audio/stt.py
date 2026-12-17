@@ -32,7 +32,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
-from .local_speech import LocalTranscription, is_local
+from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -275,16 +275,35 @@ class LocalWhisper(OpenAITranscription):
             async with self._client() as c:
                 resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
         except httpx.TransportError as exc:
-            raise RuntimeError(
-                f"no local speech-to-text server answers at {self.base_url} ({type(exc).__name__}). "
-                "Start it as in the README section Voice that stays on your Mac, or run: freefall doctor"
+            # The message is the whole hint the app's 40-character overlay
+            # shows; brain.log gets the detail. Only the loopback host and
+            # port are named, never the URL's path or query.
+            where = httpx.URL(self.base_url).netloc.decode("ascii")
+            raise LocalSpeechError(
+                "No local Whisper server. See Settings.",
+                f"No local Whisper server answers at {where} ({type(exc).__name__}). Start it as in "
+                "the README section Voice that stays on your Mac, pick a speech model on this Mac, or turn off Voice stays on this Mac "
+                "in Settings > Voice.",
             ) from exc
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.is_redirect or 300 <= resp.status_code < 400:
-            raise RuntimeError(f"local speech-to-text answered with a redirect (HTTP {resp.status_code}); refused")
+            # The audio reached the loopback server; only the redirect is not followed.
+            raise LocalSpeechError(
+                f"Local Whisper redirected (HTTP {resp.status_code}).",
+                f"Local Whisper redirected (HTTP {resp.status_code}); not followed.",
+            )
         if resp.status_code >= 400:
-            raise RuntimeError(f"local STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+            # No server text: it can echo the transcript or the request.
+            raise LocalSpeechError(
+                f"Local Whisper error (HTTP {resp.status_code}).",
+                f"Local Whisper error (HTTP {resp.status_code}). Try again or type.",
+            )
+        try:
+            return (resp.json().get("text") or "").strip()
+        except (ValueError, AttributeError):
+            raise LocalSpeechError(
+                "Local Whisper answer unreadable.", "Local Whisper returned an unreadable answer."
+            ) from None
 
 
 async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
@@ -361,6 +380,20 @@ class DeepSeekTranscription:
         return (resp.json().get("text") or "").strip()
 
 
+class SpeechOff(RuntimeError):
+    """Push to talk is off: the planner runs on this computer and no speech
+    model was picked for it (public #1220, safety/egress.keep_local)."""
+
+
+class OffSTT:
+    """stt = "off": refuses every utterance before any audio goes anywhere."""
+
+    name = "off"
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        raise SpeechOff("push to talk is off: pick a speech model on this computer, or set stt")
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -388,6 +421,8 @@ def make_stt(spec: str, config: Config) -> STT:
     language = getattr(config, "stt_language", "")
     if vendor == "fake":
         return FakeSTT(model)
+    if vendor == "off":
+        return OffSTT()
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
     if vendor in {"openai", "groq", "openai-compatible"}:

@@ -88,7 +88,7 @@ def test_speaking_again_after_the_pause_discards_the_early_transcript():
 
 
 def test_a_soft_last_word_over_a_fan_drops_the_early_transcript():
-    """code-keeper's probe on #280: a fan at -48 dBFS, the request at -30, a
+    """The reviewer's probe on #280: a fan at -48 dBFS, the request at -30, a
     pause, then its end said softly at -40. -40 is under the voice threshold
     the fan's floor sets (-36), but the full recording counts it as sound
     (above SILENCE_DBFS, -55), so the early transcript of everything before

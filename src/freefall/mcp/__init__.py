@@ -155,13 +155,19 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
-        """Look up one task by numeric ID, including notes and completion state. An ID from
-        before the app reconnected is an unknown task, never another one."""
+        """Look up one task by the numeric task_id freefall_run_task returned, as `id`: its state,
+        notes and outcome ("needs_input" when it ended on a question for the user,
+        "completed", "stopped", or null while running). Treat the id as an opaque number. After a reconnect, a brain restart
+        or an upgrade an earlier id may be unknown; then its outcome is unavailable, so check
+        what actually happened before submitting the task again. An unknown id never answers
+        for another task."""
         return await bridge.call("task_status", id=id)
 
     @m.tool()
     async def freefall_tasks() -> list[dict]:
-        """List this session's active, queued, done and stopped tasks."""
+        """List this session's active, queued, done and stopped tasks. Each has `outcome`:
+        "needs_input" (done on a question for the user: bring it back to them), "completed",
+        "stopped", or null while active or queued."""
         return await bridge.call("tasks")
 
     @m.tool()
@@ -174,6 +180,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
         Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
         and a client capturing one target app."""
+        instruction = instruction.strip()
+        if not instruction:
+            # Otherwise the empty line reaches the command parser and comes back
+            # as "invalid command batch", which names neither the tool nor the argument.
+            raise ValueError("point needs an instruction, e.g. 'Click the \"Apply\" button'")
         quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
         return await bridge.call("act", lines=[f'point "{quoted}"'])
 

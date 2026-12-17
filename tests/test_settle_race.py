@@ -18,7 +18,7 @@ from PIL import Image
 
 from brain_host import as_brain_host
 from freefall.act.executor import ExecResult
-from freefall.capture.ring import FrameRing, shows_after
+from freefall.capture.ring import META_GRACE_S, FrameRing, shows_after
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import HEADER
@@ -34,8 +34,9 @@ def jpeg(color):
     return buf.getvalue()
 
 
-async def frame(ws, seq, ts, color, captured=None):
+async def frame(ws, seq, ts, color, captured=None, meta_delay=0.0):
     await ws.send(HEADER.pack(1, ts, seq) + jpeg(color))
+    await asyncio.sleep(meta_delay)  # clients send the JPEG, then its metadata
     extra = {} if captured is None else {"captured": captured}
     await send(ws, "media.frame.meta", seq=seq, display=7, **extra)
 
@@ -53,10 +54,11 @@ def click_then_done(monkeypatch):
     )
 
 
-def run_click(monkeypatch, before_ack, after_ack):
+def run_click(monkeypatch, before_ack, after_ack, after_done=()):
     """Seconds from the click's acknowledgement to the task's end.
-    `before_ack` / `after_ack`: frames (seq, ts, color, captured) sent around
-    the ack, whose `at` is 1.5 on the client clock."""
+    `before_ack` / `after_ack`: frames (seq, ts, color, captured, meta_delay)
+    sent around the ack, whose `at` is 1.5 on the client clock. `after_done`:
+    frames sent once the done is acknowledged, while _settle is polling."""
     as_brain_host(monkeypatch, "macos")
     click_then_done(monkeypatch)
     # The planner spec below needs a key to pass the session's missing-key
@@ -83,6 +85,10 @@ def run_click(monkeypatch, before_ack, after_ack):
             done = (await until(ws, "computer.commands"))["cmds"][0]
             assert done["line"] == 'done "clicked"'
             await send(ws, "computer.command.results", results=[dict(cmd_id=done["cmd_id"], at=3.5, ok=True)])
+            if after_done:
+                await asyncio.sleep(0.05)  # the done's ack lands and _settle starts polling
+            for f in after_done:
+                await frame(ws, *f)
             await until(ws, "task.updated", state="done")
             return time.monotonic() - acked
 
@@ -105,6 +111,15 @@ def test_frame_captured_before_the_input_never_settles(monkeypatch):
     # Changed and arriving after the ack, but captured (1.4) before the input
     # was posted (1.5): it cannot show the click, so _settle keeps waiting.
     elapsed = run_click(monkeypatch, before_ack=[], after_ack=[(18, 1.45, "black", 1.4)])
+    assert elapsed >= TIMEOUT
+
+
+def test_frame_whose_metadata_lags_its_jpeg_never_settles(monkeypatch):
+    # Same frame as above, but it arrives while _settle is polling and its
+    # media.frame.meta (captured 1.4, before the input) lands 20 ms after the
+    # JPEG. _settle must not take the changed frame by its arrival time in
+    # that gap.
+    elapsed = run_click(monkeypatch, before_ack=[], after_ack=[], after_done=[(18, 1.45, "black", 1.4, 0.02)])
     assert elapsed >= TIMEOUT
 
 
@@ -187,6 +202,46 @@ def test_frame_captured_before_the_click_is_no_change_for_done():
     assert len(provider.calls) == 2, result
     assert "No visible screen change after click 746 519" in provider.calls[1]["messages"][1].content
     assert result.status == "done" and result.summary == "already submitted"
+
+
+def test_ring_waits_for_the_metadata_before_judging_by_arrival():
+    """The JPEG lands before its media.frame.meta. A frame captured before the
+    input must not settle in that gap by its arrival time."""
+
+    async def go():
+        ring = FrameRing(4)
+        late = ring.push(Frame(b"", 1, 1, 10.5, changed=True))  # after the ack, no meta yet
+
+        async def meta():
+            await asyncio.sleep(0.02)
+            late.meta.update(captured=1.4, meta_received=True)  # captured before the input
+
+        task = asyncio.create_task(meta())
+        assert await ring.wait_change_after(10.0, 0.2, client_t=1.5) is None
+        await task
+
+    asyncio.run(go())
+
+
+def test_ring_metadata_without_captured_or_no_metadata_keeps_the_ack_rule():
+    async def go():
+        loop = asyncio.get_running_loop()
+        ring = FrameRing(4)
+        ring.push(Frame(b"", 1, 1, 10.5, changed=True, meta={"meta_received": True}))
+        t0 = loop.time()
+        assert await ring.wait_change_after(10.0, 1.0, client_t=1.5) is not None
+        assert loop.time() - t0 < META_GRACE_S  # older client: its meta is here, no wait
+
+        ring = FrameRing(4)
+        ring.push(Frame(b"", 1, 1, 10.5, changed=True))  # a client that sends no metadata
+        t0 = loop.time()
+        assert await ring.wait_change_after(10.0, 1.0, client_t=1.5) is not None
+        assert META_GRACE_S <= loop.time() - t0 < 0.5  # the grace, not the timeout
+        t0 = loop.time()
+        assert await ring.wait_change_after(10.0, 1.0) is not None  # no `at`: no wait
+        assert loop.time() - t0 < META_GRACE_S
+
+    asyncio.run(go())
 
 
 def click_then_failed_type_brain(captured, failed_at):

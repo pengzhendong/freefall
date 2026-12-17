@@ -611,3 +611,37 @@ def test_mcp_point_tool_quotes_the_instruction():
     parsed = parse_line(args["lines"][0])
     assert parsed.verb == "point" and parsed.args["text"] == 'Click "Apply" \\ now'
     assert json.dumps(args)  # plain data over the control channel
+
+
+@pytest.mark.parametrize(
+    "url, proxy",
+    [("ws://127.0.0.1:8770/ws", None), ("ws://[::1]:8770/ws", None), ("wss://gpu.example.net/ws", True)],
+)
+def test_a_remote_dexter_server_goes_through_the_system_proxy(monkeypatch, url, proxy):
+    import websockets.asyncio.client
+
+    seen = {}
+
+    async def connect(uri, **kwargs):
+        seen.update(kwargs, uri=uri)
+
+    monkeypatch.setattr(websockets.asyncio.client, "connect", connect)
+    asyncio.run(DexterPointer(url)._open())
+    assert seen["uri"] == url and seen["proxy"] is proxy
+
+
+@pytest.mark.parametrize(
+    "proxy_url, error",
+    [
+        ("http://alice:s3cret@[::1]:1", "ConnectionRefusedError"),  # nothing listening
+        ("ftp://alice:s3cret@[::1]:1", "InvalidProxy"),  # a scheme websockets cannot use
+    ],
+)
+def test_a_bad_system_proxy_fails_cleanly_without_echoing_it(monkeypatch, proxy_url, error):
+    for name in ("no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    with pytest.raises(PointerError) as err:
+        asyncio.run(probe("wss://gpu.example.net/ws", key="k", timeout=5.0))
+    assert str(err.value) == f"cannot reach wss://gpu.example.net/ws ({error})"
+    assert "s3cret" not in str(err.value) and "alice" not in str(err.value)

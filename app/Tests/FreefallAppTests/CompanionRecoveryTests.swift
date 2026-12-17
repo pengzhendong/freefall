@@ -99,7 +99,7 @@ struct CompanionRecoveryTests {
         #expect(!state.answerIsProblem)
         let message = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests per minute"
         s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message))))
-        #expect(state.answer == message && state.answerIsProblem)
+        #expect(state.answer == message + ". Wait a minute or pick another model." && state.answerIsProblem)
         // A short error is all on the companion: the answer stays.
         state.showAnswer("The invoice total is 120 EUR.")
         s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys"))))

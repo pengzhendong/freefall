@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Pure logic for starting the local brain from the app: which provider spec,
@@ -41,7 +42,7 @@ public enum BrainLaunch {
 
     public static let providers: [Provider] = [
         Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
-                 defaultModel: "google/gemini-3.1-flash-lite", keyHint: "One key for many models: openrouter.ai/keys"),
+                 defaultModel: "anthropic/claude-haiku-5.5", keyHint: "One key for many models: openrouter.ai/keys"),
         Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
                  defaultModel: "gpt-6-luna", keyHint: "platform.openai.com/api-keys"),
         Provider(name: "Anthropic", vendor: "anthropic", keyAccount: "ANTHROPIC_API_KEY",
@@ -51,7 +52,7 @@ public enum BrainLaunch {
         Provider(name: "DeepSeek", vendor: "deepseek", keyAccount: "DEEPSEEK_API_KEY",
                  defaultModel: "deepseek-flash", keyHint: "platform.deepseek.com/api_keys"),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
-                 defaultModel: "qwen2.5vl:7b", keyHint: "Runs on this Mac with Ollama, no key needed"),
+                 defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
@@ -68,7 +69,7 @@ public enum BrainLaunch {
     /// in the Keychain.
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
-        let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY",
+        let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
                        "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
                        "openai": "OPENAI_API_KEY", "qwen-audio": "DASHSCOPE_API_KEY"][liveVendor]
         var out: [String] = []
@@ -78,15 +79,26 @@ public enum BrainLaunch {
         return out
     }
 
-    /// Environment for the brain the app starts: the app's own environment,
-    /// plus the Keychain keys (child process only; never arguments, files or
-    /// the WebSocket), plus the key names (never values) so the brain can say
-    /// where its key came from, plus the exit-with-app switch: the brain quits
-    /// when the app closes its stdin, so a crashed app never leaves a brain
-    /// with stale keys behind.
+    /// A model API key the app's own environment may carry (exported in a
+    /// shell the app was opened from, or set with launchctl): any `*_API_KEY`
+    /// and every Keychain account name, in any case (public #1220).
+    static func isInheritedAPIKeyEnv(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return upper.hasSuffix("_API_KEY") || keyAccounts.contains(upper)
+    }
+
+    /// Environment for the brain the app starts: the app's own environment
+    /// without inherited model API keys (public #1220: the app names only the
+    /// companies whose key is saved in it, so only those keys may reach its
+    /// brain), plus the Keychain keys (child process only; never arguments,
+    /// files or the WebSocket), plus the key names (never values) so the brain
+    /// can say where its key came from, plus the exit-with-app switch: the
+    /// brain quits when the app closes its stdin, so a crashed app never
+    /// leaves a brain with stale keys behind. A brain started by hand keeps
+    /// its own environment; this is only the app's launch.
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil) -> [String: String] {
-        var env = base
+        var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
@@ -111,6 +123,50 @@ public enum BrainLaunch {
         return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
     }
 
+    /// Who signs an owner proof. The two labels keep the app's proof from
+    /// being replayed as the brain's (src/freefall/server/__init__.py).
+    public enum OwnerRole: String, Sendable {
+        case app = "freefall owner app\n"
+        case brain = "freefall owner brain\n"
+    }
+
+    /// hex HMAC-SHA256(token, role + nonce). The token never crosses the
+    /// socket: the app sends a fresh nonce and its proof in session.create,
+    /// and opens nothing to a brain whose session.created lacks the brain's.
+    public static func ownerProof(token: String, role: OwnerRole, nonce: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data((role.rawValue + nonce).utf8),
+                                                  using: SymmetricKey(data: Data(token.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// What the app says when another program holds the port of the brain it
+    /// would start. That program gets no session.
+    public static func foreignListenerNote(url: String) -> String {
+        let place = localEndpoint(url).map { "port \($0.port)" } ?? "the brain's port"
+        return "A Freefall brain this app did not start is using \(place), so Freefall did not connect to it. "
+            + "Quit that brain, or to use a brain you started yourself, turn off Start the brain automatically "
+            + "in Settings > Brain."
+    }
+
+    /// The brain URL's port and the next `count` are all held by other programs.
+    public static func portsTakenMessage(port: Int, count: Int) -> String {
+        "Port \(port) and the next \(count) are used by other programs (not a Freefall brain), so Freefall's brain "
+            + "could not start. Quit one of them (to see which: lsof -nP -iTCP:\(port) -sTCP:LISTEN), "
+            + "or set another port in Settings > Brain."
+    }
+
+    /// What the app says when auto-start is on but the brain it started is
+    /// not there to prove itself; it opens no session then.
+    public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
+        + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
+
+    /// Constant-time comparison of two proofs.
+    public static func proofsMatch(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
     /// In-memory fingerprint of the keys a brain was started with, so a
     /// changed key restarts it. Hasher is seeded per process; never persisted.
     public static func fingerprint(_ keys: [String: String]) -> Int {
@@ -133,22 +189,102 @@ public enum BrainLaunch {
         return note
     }
 
-    /// Scrub key values and common token shapes from text shown in the UI.
+    /// Auth schemes beyond Bearer and Basic (src/freefall/redact.py
+    /// `_AUTH_SCHEMES`): after `Authorization:` the token is the word after
+    /// the scheme.
+    static let authSchemes = #"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)"#
+
+    /// The same shapes as the brain's `redact.py` `_PATTERNS`, plus Groq
+    /// (`gsk_`) and xAI (`xai-`) keys: (pattern, template, case-insensitive).
+    static let redactPatterns: [(String, String, Bool)] = [
+        (#"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"#, "$1 [redacted]", true),
+        (#"(authorization"?\s*[:=]\s*"?"# + authSchemes + #"\s+)[^\s"',;&}]{6,}"#, "$1[redacted]", true),
+        (#"(authorization"?\s*[:=]\s*"?)(?!\s*(?:(?:Bearer|Basic)|"# + authSchemes + #")\b)[^\r\n"']+"#,
+         "$1[redacted]", true),
+        (#"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret|sig|signature"#
+            + #"|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)"#
+            + #"[^&\s"'<>]+"#, "$1[redacted]", true),
+        (#"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)"?\s*[:=]\s*"?)"#
+            + #"(?!Bearer\b|Basic\b|"# + authSchemes + #"\b)[^\s"',;&}]{6,}"#, "$1[redacted]", true),
+        (#"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"?\s*=\s*"?)[^\s"',;&}]{6,}"#,
+         "$1[redacted]", true),
+        (#"\bsk-[A-Za-z0-9_\-]{8,}"#, "[redacted]", false),
+        (#"\bgsk_[A-Za-z0-9]{16,}"#, "[redacted]", false),
+        (#"\bxai-[A-Za-z0-9]{16,}"#, "[redacted]", false),
+        (#"\bxox[abposr]-[A-Za-z0-9\-]{8,}"#, "[redacted]", false),
+        (#"\bvck_[A-Za-z0-9_\-]{16,}"#, "[redacted]", false),
+        (#"\bAIza[0-9A-Za-z_\-]{30,}"#, "[redacted]", false),
+        (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"#, "[redacted]", false),
+    ]
+
+    /// user:password@ in a URL (a proxy URL in a connection error): from the
+    /// first "://" to the last "@" of the whitespace-free token, as the
+    /// brain does (the password may hold "/" or "@"). The host stays.
+    static func scrubURLCredentials(_ text: String) -> String {
+        guard text.contains("://") else { return text }
+        var out = ""
+        var token = ""
+        func flush() {
+            if let scheme = token.range(of: "://"), let at = token.range(of: "@", options: .backwards),
+               at.lowerBound > scheme.upperBound {
+                out += token[..<scheme.upperBound] + "[redacted]" + token[at.lowerBound...]
+            } else {
+                out += token
+            }
+            token = ""
+        }
+        for ch in text {
+            if ch.isWhitespace {
+                flush()
+                out.append(ch)
+            } else {
+                token.append(ch)
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// Scrub key values and common token shapes from text shown in the UI or
+    /// copied into a report. `secrets` are replaced longest first, so a key
+    /// that starts with a shorter one never leaves its tail visible.
     public static func redact(_ text: String, secrets: [String]) -> String {
         var t = text
-        for s in secrets where s.count >= 8 { t = t.replacingOccurrences(of: s, with: "[redacted]") }
-        let patterns = [(#"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"#, "$1 [redacted]"),
-                        (#"\bsk-[A-Za-z0-9_\-]{8,}"#, "[redacted]"),
-                        (#"\bAIza[0-9A-Za-z_\-]{30,}"#, "[redacted]"),
-                        (#"([?&](?:key|api[_-]?key|access[_-]?token|token)=)[^&\s"']+"#, "$1[redacted]")]
-        for (p, r) in patterns {
-            t = t.replacingOccurrences(of: p, with: r, options: [.regularExpression, .caseInsensitive])
+        for s in Set(secrets).filter({ $0.count >= 8 }).sorted(by: { $0.count > $1.count }) {
+            t = t.replacingOccurrences(of: s, with: "[redacted]")
+        }
+        t = scrubURLCredentials(t)
+        for (p, r, ci) in redactPatterns {
+            t = t.replacingOccurrences(of: p, with: r, options: ci ? [.regularExpression, .caseInsensitive] : .regularExpression)
         }
         return t
     }
 
+    /// Every Keychain account a key may be saved under: each provider's, the
+    /// Live models' and any other the app stored (`stored`, read from the
+    /// Keychain). A report scrubs them all: an older brain log may come from
+    /// another provider than the one selected now.
+    public static func everyKeyAccount(stored: [String]) -> [String] {
+        var out: [String] = []
+        let known = providers.compactMap(\.keyAccount) + ["GEMINI_API_KEY", "OPENAI_API_KEY"]
+        for a in known + stored where !a.isEmpty && !out.contains(a) { out.append(a) }
+        return out
+    }
+
     public static func provider(named name: String) -> Provider {
         providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
+    }
+
+    /// What to run once before the Local model works: the exact `ollama pull`
+    /// for the model that will be used (the default when the field is empty).
+    /// Freefall never downloads it, so the onboarding names the command.
+    public static func localPullHint(model: String) -> String {
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let local = provider(named: "Local")
+        let name = m.isEmpty ? local.defaultModel : m
+        let size = name == local.defaultModel ? " (a 3.3 GB download)" : ""
+        return "Ollama on this Mac. No key, no cloud. Install Ollama, then run ollama pull \(name) once in "
+            + "Terminal\(size). Freefall never downloads it for you."
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
@@ -269,11 +405,13 @@ public enum BrainLaunch {
 
     /// Pick the command: the brain bundled in the app (DMG build), then the
     /// recorded venv Python, then the venv next to the app, then `uv run` in
-    /// the repo. `exists` is injected for tests.
+    /// the repo. `exists` is injected for tests. The model goes as
+    /// `--app-provider`: a model the user's config file names for the same
+    /// service wins over the app's default (public #1276).
     public static func command(install: Install?, bundlePath: String, uvCandidates: [String],
                                host: String, port: Int, providerSpec: String, extraArguments: [String] = [],
                                exists: (String) -> Bool) throws -> Command {
-        let serve = ["-m", "freefall.cli", "serve", "--host", host, "--port", String(port), "--provider", providerSpec]
+        let serve = ["-m", "freefall.cli", "serve", "--host", host, "--port", String(port), "--app-provider", providerSpec]
             + extraArguments
         return try pythonCommand(serve, install: install, bundlePath: bundlePath, uvCandidates: uvCandidates,
                                  exists: exists)

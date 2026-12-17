@@ -30,6 +30,8 @@ from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+# What a turn with images and no prompt asks.
+DEFAULT_PROMPT = "Describe what is on screen and suggest the next step."
 DEFAULT_AUDIO_SAMPLE_RATE = 16_000
 MAX_VIDEO_FPS = 1.0
 RESUMPTION_HANDLE_TTL_S = 2 * 60 * 60  # 2 hours per Gemini Live API docs
@@ -450,14 +452,26 @@ class GeminiLiveSession:
             return
         await self._send_json({"realtimeInput": {"text": text}})
 
-    async def send_client_content(self, messages: Sequence[Message], *, turn_complete: bool = True) -> None:
-        """Send structured conversation turns via `clientContent`."""
+    async def send_client_content(
+        self, messages: Sequence[Message], *, turn_complete: bool = True, images: Sequence[Frame] = ()
+    ) -> None:
+        """Send structured conversation turns via `clientContent`. `images` go
+        as inlineData parts before the text of the last user turn (a new user
+        turn when there is none), in order, so the turn is answered with them."""
         turns: list[dict[str, Any]] = []
         for m in messages:
             if m.role == "system":
                 continue
             role = "model" if m.role == "assistant" else "user"
             turns.append({"role": role, "parts": [{"text": m.content}]})
+        if images:
+            last = next((t for t in reversed(turns) if t["role"] == "user"), None)
+            if last is None:
+                last = {"role": "user", "parts": []}
+                turns.append(last)
+            inline = [{"inlineData": {"mimeType": f.mime, "data": f.b64()}} for f in images]
+            last["parts"] = inline + last["parts"]
+            self.state.frames_sent += len(images)
         if not turns and not turn_complete:
             return
         await self._send_json({"clientContent": {"turns": turns, "turnComplete": turn_complete}})
@@ -701,12 +715,26 @@ class GeminiLiveProvider:
         try:
             await session.connect(timing=self.timing)
 
-            # Planner prompts reference images by position. Wait for each slot
-            # unless that would delay live audio or video.
-            if pace_images is None:
-                pace_images = audio is None and frames is None
-            for frame in images:
-                await session.send_frame(frame, wait=pace_images)
+            # A typed turn carries its images inside the clientContent user
+            # turn. Sent as realtime video they were not used: Google's docs
+            # say realtime input is "optimized for responsiveness at the
+            # expense of deterministic ordering", and on gemini-4-live and
+            # gemini-3.8-live 0 of 4 typed turns pointed at the right control
+            # (also 0 of 4 with the question as realtime text after the
+            # frame); inline, 4 of 4. Same Frame objects the planner sends any
+            # provider, so the same frame hold, masking and Private mode
+            # checks applied. A voice turn keeps realtime video with its audio.
+            inline = audio is None and bool(images)
+            if inline:
+                if not non_system:
+                    non_system = [Message("user", DEFAULT_PROMPT)]
+            else:
+                # Planner prompts reference images by position. Wait for each
+                # slot unless that would delay live audio or video.
+                if pace_images is None:
+                    pace_images = audio is None and frames is None
+                for frame in images:
+                    await session.send_frame(frame, wait=pace_images)
 
             # Stream concurrent live screen frames if caller supplied an async iterator.
             if frames is not None:
@@ -731,9 +759,9 @@ class GeminiLiveProvider:
                 elif non_system:
                     await session.send_client_content([], turn_complete=True)
             elif non_system:
-                await session.send_client_content(non_system, turn_complete=True)
+                await session.send_client_content(non_system, turn_complete=True, images=images if inline else ())
             else:
-                await session.send_text("Describe what is on screen and suggest the next step.")
+                await session.send_text(DEFAULT_PROMPT)
 
             async for delta in session.receive_turn(timing=self.timing):
                 yield delta

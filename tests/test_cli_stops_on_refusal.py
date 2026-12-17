@@ -145,7 +145,7 @@ def test_the_brain_reads_the_return_keys_of_its_own_os():
 @pytest.mark.parametrize("delay_s", [0.01, 0.02, 0.03])
 @pytest.mark.parametrize(("host", "keycode"), [(h, k) for h, keys in RETURN_KEYS.items() for k in keys])
 def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(host, keycode, delay_s, clock, monkeypatch):
-    # code-keeper's probe: with the raw monitor count this typed 20 or 40
+    # The reviewer's probe: with the raw monitor count this typed 20 or 40
     # of 45 characters and stopped with "typing interrupted by user input".
     # The brain reads the late key as `host` does, so a Windows Return is
     # checked on every runner; "windows" also ticks the clock in 15.6 ms

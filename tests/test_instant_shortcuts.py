@@ -137,7 +137,7 @@ def test_a_denied_shortcut_posts_nothing(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     NoNetwork(monkeypatch)
 
-    async def deny(self, cmd, frame=None, context="", under="", targets=(), held=()):
+    async def deny(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
         return Verdict("deny", "test: denied", 1.0)
 
     monkeypatch.setattr(SafetyGate, "assess", deny)
@@ -152,3 +152,37 @@ def test_a_denied_shortcut_posts_nothing(monkeypatch):
             assert not s.acted
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        ("Atrás", "back"),
+        ("Nueva pestaña", "new_tab"),
+        ("buscar en esta página", "find"),
+        ("Recarga la página", "reload"),
+    ],
+)
+def test_decomposed_accent_forms_match_too(text, name):
+    """Dictation and some keyboards emit NFD (a + combining accent); the
+    NFC-only phrase regexes must still match it (public #1170, Jackzigen)."""
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFD", text)
+    assert decomposed != text
+    mac = instant.match(decomposed, platform="macos", app="Safari")
+    assert mac is not None and mac.kind == "press" and mac.keys == MAC[name], text
+
+
+@pytest.mark.parametrize("body", ["Ω", "R = 4.7 kΩ", "atrás"])
+def test_typed_text_is_not_normalised(body):
+    """Only the copy matched against the shortcut phrases is normalised: the
+    text that gets typed stays as sent. NFC turns the Ohm sign (U+2126) into
+    Greek capital omega (U+03A9) and composes "a" + U+0301; neither may change."""
+    import unicodedata
+
+    assert unicodedata.normalize("NFC", body) != body
+    for text in (f"type {body}", f'type "{body}"'):
+        got = instant.match(text, platform="macos", app="Safari")
+        assert got is not None and got.kind == "type", text
+        assert got.text == body, (text, got.text)

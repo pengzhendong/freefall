@@ -1,4 +1,4 @@
-"""The deny patterns stay linear on adversarial input (code-keeper, #321).
+"""The deny patterns stay linear on adversarial input (review of #321).
 
 Every prefix with every unit of clients/brain/gate/tests/fixtures/backtracking.json
 (pieces of each alternative of the deny patterns) is repeated n times and to
@@ -26,6 +26,7 @@ DATA = json.loads(
 CHECKS = {
     "deny": lambda t: g.DENY_TEXT.search(g.normalize_for_deny(t)),
     "windows": g.windows_deny,
+    "windows_ask": g.windows_asks,
 }
 # Below this a timing is mostly noise, so growth is not judged on it.
 FLOOR_MS = 0.5

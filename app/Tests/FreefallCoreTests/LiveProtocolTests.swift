@@ -40,7 +40,28 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
-        #expect(LiveProviders.forApp("qwen-audio:qwen-audio-3.1-realtime-plus") == "qwen-audio:qwen-audio-3.1-realtime-plus")
+    }
+
+    @Test func qwenAudioUsesDashScopeAndOnlyMutesItsOwnPlayback() {
+        let spec = "qwen-audio:qwen-audio-3.1-realtime-plus"
+        #expect(LiveProviders.forApp(spec) == spec)
+        #expect(Disclosure.recipients(provider: "Demo", liveProvider: spec, openAIKey: false) == ["Alibaba Cloud"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: spec) == ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"])
+        #expect(LiveProviders.mutesMicDuringPlayback(spec))
+        #expect(LiveProviders.mutesMicDuringPlayback("qwen-audio-realtime:qwen-audio-3.1-realtime-flash"))
+        #expect(!LiveProviders.mutesMicDuringPlayback("gemini-duplex:gemini-live-duplex-1"))
+        #expect(!LiveProviders.mutesMicDuringPlayback("openai-realtime:gpt-realtime-2.1"))
+        #expect(!LiveProviders.mutesMicDuringPlayback(nil))
+    }
+
+    @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {
+        #expect(LiveProviders.appDefault == "gemini-live:gemini-live-1")
+        #expect(LiveProviders.forApp("gemini-duplex:gemini-live-duplex-1") == "gemini-duplex:gemini-live-duplex-1")
+        // The full-duplex model goes to Google like the other Gemini Live models.
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-duplex:gemini-live-duplex-1", openAIKey: false)
+            == ["Anthropic", "Google"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-duplex:gemini-live-duplex-1")
+            == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
     }
 
     @Test func readsTheSpeechModelTool() {

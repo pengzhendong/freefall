@@ -34,6 +34,25 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
+# Gemini counts thinking tokens against maxOutputTokens: gemini-4-hydrogen at
+# thinkingLevel low spent 53 to 183 of them on one planner turn, and with a
+# budget below that it returned no text (finishReason MAX_TOKENS). A model
+# that may think gets this much room on top of the turn's own max_tokens;
+# unused room costs nothing.
+THINKING_HEADROOM = 2048
+# The lowest output cap among current models (gemini-4-argon and -carbon).
+MAX_OUTPUT_CAP = 32768
+
+
+def output_budget(max_tokens: int, thinking: dict | None) -> int:
+    """maxOutputTokens for a turn of `max_tokens` visible tokens. No headroom
+    when thinking is off (thinkingBudget 0) or minimal; otherwise the model
+    may think, at the level asked or at its own default."""
+    if thinking and (thinking.get("thinkingBudget") == 0 or thinking.get("thinkingLevel") == "minimal"):
+        return max_tokens
+    return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+
+
 def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
@@ -47,7 +66,7 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
             contents.append({"role": "user", "parts": []})
         parts = [{"inline_data": {"mime_type": f.mime, "data": f.b64()}} for f in images]
         contents[-1]["parts"] = parts + contents[-1]["parts"]
-    gen: dict = {"maxOutputTokens": max_tokens, "temperature": 0.2}
+    gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
     payload: dict = {"contents": contents, "generationConfig": gen}
@@ -100,7 +119,12 @@ class GeminiProvider:
             yielded = False
             try:
                 async for ev in sse_json(
-                    url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
+                    url,
+                    headers=headers,
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                    model_spec=self.name,
                 ):
                     if "error" in ev:
                         err = ev["error"] if isinstance(ev["error"], dict) else {}
@@ -117,6 +141,8 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            self.timing.truncated = True
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")

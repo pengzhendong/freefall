@@ -157,7 +157,7 @@ def test_the_recheck_gets_the_same_plan_keywords():
     first, again = gate.calls
     assert again.pop("allow_fast") is False
     assert len(planned) == 1 and first == again == planned[0]
-    assert set(first) == {"targets", "held"}
+    assert set(first) == {"targets", "held", "app"}
 
 
 # ------------------------------------------------ the normal path
@@ -482,6 +482,9 @@ class LabelSession:
 
     def validate_mode(self, mode):
         pass
+
+    def frame_hold(self, frame=None):
+        return None
 
     async def label(self, value):
         if self.on_label is not None:

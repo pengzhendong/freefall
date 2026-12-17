@@ -9,6 +9,10 @@ from collections import deque
 from ..types import Frame
 
 
+# How long _settle waits for a frame's metadata (and its `captured`) after the JPEG.
+META_GRACE_S = 0.05
+
+
 class FrameRing:
     def __init__(self, size: int = 8):
         self._frames: deque[Frame] = deque(maxlen=size)
@@ -115,8 +119,41 @@ class FrameRing:
         frame whose meta carries `captured` (when its pixels were captured, same
         clock) is judged by that instead: such a frame can reach the brain
         before the acknowledgement does, and one captured before the input
-        never counts, however late it arrives."""
-        return await self.wait_for(lambda f: f.changed and shows_after(f, t, client_t), timeout)
+        never counts, however late it arrives.
+
+        Clients send a frame's JPEG before its `media.frame.meta`. With
+        `client_t`, a frame whose meta has not arrived yet is not judged by its
+        arrival time at once: it waits up to META_GRACE_S for `captured`, so a
+        late frame captured before the input is not taken in that gap. A client
+        that sends no metadata at all only costs that wait."""
+        loop = asyncio.get_running_loop()
+        seen: dict[int, float] = {}
+        timers: dict[int, asyncio.TimerHandle] = {}
+
+        def wake(key: int) -> None:
+            timers.pop(key, None)
+            self.notify()
+
+        def shows(f: Frame) -> bool:
+            if not (f.changed and shows_after(f, t, client_t)):
+                return False
+            if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+                return True
+            now = loop.time()
+            end = seen.setdefault(id(f), now) + META_GRACE_S
+            if now >= end:
+                return True
+            # wait_for wakes on a push only: wake it again when the grace ends,
+            # or a client that sends no metadata waits out the whole timeout.
+            if id(f) not in timers:
+                timers[id(f)] = loop.call_at(end, wake, id(f))
+            return False
+
+        try:
+            return await self.wait_for(shows, timeout)
+        finally:
+            for h in timers.values():
+                h.cancel()
 
 
 def shows_after(f: Frame, t: float, client_t: float | None) -> bool:

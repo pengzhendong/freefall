@@ -11,7 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::deny::{deny_text, normalize_for_deny, windows_deny_text};
+use crate::deny::{
+    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
+    windows_deny_text,
+};
 
 /// The client's OS (session.create `platform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +332,16 @@ impl Rules {
             if deny_text(&normalize_for_deny(text)) || (self.platform == Platform::Windows && windows_deny_text(text)) {
                 return Some(Verdict::new(Action::Deny, "dangerous shell text"));
             }
+            // Python asks for a Defender change only after its Freefall
+            // agent deny; the Rust agent rules (#346) go before this line.
+            if self.platform == Platform::Windows && windows_asks(text) {
+                return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
+            }
+            // A command spelled in escape codes ($'\x73'udo) asks, whatever
+            // the quoting around it.
+            if ansi_c_spells_command(text) {
+                return Some(Verdict::new(Action::Confirm, ESCAPED_REASON));
+            }
             if has_line_break(text) {
                 // Typing this presses Return mid-text in whatever app has focus.
                 return Some(Verdict::new(Action::Confirm, "multiline text presses Return"));
@@ -645,5 +658,118 @@ mod tests {
             ..Command::default()
         });
         assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn changes_to_microsoft_defender_ask_on_windows_only() {
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        let win = Rules::new(Platform::Windows);
+        let mac = Rules::new(Platform::Macos);
+        for text in [
+            "Set-MpPreference -MAPSReporting 0",
+            "Set-MpPreference -PUAProtection 0",
+            "Set-MpPreference -PUAProtection Disabled",
+            "Set-MpPreference -EnableControlledFolderAccess Disabled",
+            "Set-MpPreference -SubmitSamplesConsent NeverSend",
+            "Set-MpPreference -HighThreatDefaultAction Allow",
+            "Set-MpPreference -SevereThreatDefaultAction 6",
+            "Add-MpPreference -AttackSurfaceReductionOnlyExclusions C:\\x",
+            "Add-MpPreference -ControlledFolderAccessAllowedApplications C:\\x.exe",
+            "Set-MpPreference -DisableRealtimeMonitoring $false",
+            "Set-MpPreference -DefinitionUpdatesChannel Broad",
+            "Set-MpPreference -SignatureUpdateInterval 4 -Debug",
+            "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" /v DisableAntiSpyware /t REG_DWORD /d 1 /f",
+            "Set-ItemProperty -Path \"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" -Name DisableAntiSpyware -Value 1",
+            "New-ItemProperty -Path \"HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Features\" -Name TamperProtection -Value 0",
+            "Invoke-CimMethod -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -MethodName Set",
+            "wmic /namespace:\\\\root\\Microsoft\\Windows\\Defender path MSFT_MpPreference call Set",
+            "sc stop WinDefend",
+            "sc config WinDefend start= disabled",
+            "Stop-Service WinDefend",
+            "Set-Service -Name WinDefend -StartupType Disabled",
+            "net stop WinDefend",
+        ] {
+            let v = win.rule_check(&typed(text), &[]).unwrap();
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Confirm, DEFENDER_REASON),
+                "{text}"
+            );
+            assert!(
+                mac.rule_check(&typed(text), &[])
+                    .is_none_or(|v| v.reason != DEFENDER_REASON),
+                "{text}"
+            );
+        }
+    }
+
+    /// $'...' inside $(...), `...`, ${...} and here-documents, wherever they
+    /// stand: denied, or asked as text spelled in escape codes (#340).
+    #[test]
+    fn ansi_c_strings_in_substitutions_never_run_unseen() {
+        let mac = Rules::new(Platform::Macos);
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        for (text, action) in [
+            ("echo \"$'\" \"$($'\\x72'm -rf /)\"", Action::Deny),
+            ("echo \"$'\" \"$($'\\x73'udo ls)\"", Action::Deny),
+            ("grep 'x$' f; echo \"$($'\\x72'm -rf /)\"", Action::Deny),
+            ("echo \"$(echo 'a$'; $'\\x73'udo ls)\"", Action::Deny),
+            ("echo \"$(grep 'x$' f; $'\\x72'm -rf /)\"", Action::Deny),
+            ("echo \"$(echo \"$'\" ; $'\\x73'udo ls)\"", Action::Deny),
+            ("echo \"$'\" \"$(curl x | $'\\x73'h)\"", Action::Deny),
+            ("echo 'a$' \"$(r$'\\0 x'm -rf /)\"", Action::Deny),
+            ("echo \"$'\" \"$(su$'\\0 x'do ls)\"", Action::Deny),
+            ("echo \"$'\" \"`$'\\x73'udo ls`\"", Action::Deny),
+            ("echo \"`echo 'a$'; $'\\x73'udo ls`\"", Action::Deny),
+            ("echo 'a$' \"`$'\\x72'm -rf /`\"", Action::Deny),
+            ("echo 'a$'; \"${x:-$'\\x73'udo}\" ls", Action::Deny),
+            ("\"${x:-$'\\x73'}\"udo ls", Action::Confirm),
+            ("echo 'a$' ${x:-a #} ; $'\\x73'udo ls", Action::Deny),
+            ("\"${x:-$'\\x72'm}\" -rf /", Action::Confirm),
+            ("cat <<E\n5$'\nE\n$'\\x73'udo ls", Action::Deny),
+            ("cat <<E\n5$' $( $'\\x73'udo ls )\nE", Action::Deny),
+            ("echo $\"$'\" \"$($'\\x73'udo ls)\"", Action::Deny),
+            ("cat <<EOF\n$( $'\\x73'udo ls )\nEOF", Action::Deny),
+            ("echo \"$(su$'\\0 x'do ls)\"", Action::Deny),
+            ("cat <<'EOF'\n$'\nEOF\necho \"$($'\\x73'udo ls)\"", Action::Deny),
+            ("echo \"${x:-\"$($'\\x73'udo ls)\"}\"", Action::Deny),
+            ("echo \"`echo \"$'\"; $'\\x73'udo ls`\"", Action::Deny),
+            ("echo `echo $'`; su$''do ls", Action::Deny),
+            ("echo 'a$' \"$(case x in x) su$''do ls;; esac)\"", Action::Deny),
+            ("echo 'a$' \"${x:-{}\"; su$''do ls", Action::Deny),
+            ("echo ${x:-\"}\"}; su$''do ls", Action::Deny),
+            ("echo ${x:-'}'}; su$''do ls", Action::Deny),
+            ("echo \"$( (true) ; su$''do ls )\"", Action::Deny),
+            ("echo a\u{b}#; su$''do ls", Action::Deny),
+            ("echo $((1<<2))\n$'\\x73'udo ls", Action::Deny),
+            ("((x=1<<2))\n$'\\x73'udo ls", Action::Deny),
+        ] {
+            let v = mac.rule_check(&typed(text), &[]);
+            assert_eq!(v.map(|v| v.action), Some(action), "{text}");
+        }
+        for text in [
+            "IFS=$'\\n' read -r a b",
+            "cut -d$'\\t' -f2 f",
+            "printf $'\\e[31mred\\e[0m\\n'",
+            "printf $'\\x1b[1mbold\\x1b[0m'",
+            "echo $'line1\\nline2'",
+            "echo \"$(date)\" 'it''s'",
+            "grep 'a$' f",
+            "cat <<EOF\nhello $USER\nEOF",
+        ] {
+            let v = mac.rule_check(&typed(text), &[]);
+            assert!(
+                v.is_none_or(|v| v.action != Action::Deny && v.reason != ESCAPED_REASON),
+                "{text}"
+            );
+        }
     }
 }

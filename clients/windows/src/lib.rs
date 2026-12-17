@@ -21,6 +21,7 @@
 //! (checked from a Mac with `make check-windows`).
 
 pub mod background;
+pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -30,10 +31,16 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
+use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
-pub const CLIENT_NAME: &str = "freefall-windows/0.1";
+pub const CLIENT_NAME: &str = concat!(
+    "freefall-windows/",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -63,17 +70,68 @@ pub fn main() -> i32 {
     };
     let print = |line: String| println!("{line}");
     let result = if a.fake {
+        // --fake never starts a brain: it is the Start menu entry's check
+        // for one that already answers.
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        eprintln!("{}", disclosure(&a));
-        real(&a, print)
+        run_real(&a, print)
     };
     runner::exit_code(result)
 }
 
+/// A real run, with the bundled brain started first when none listens
+/// (public #1213), before anything is shared.
+fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
+    let mut started = ensured.started;
+    if let Some(b) = &started {
+        for note in b.notes() {
+            eprintln!("brain: {note}");
+        }
+    }
+    // The brain may listen on the next free port (another program held the asked one).
+    let a = &Args {
+        brain: ensured.url,
+        ..a.clone()
+    };
+    let owner_token = ensured.owner_token;
+    // A run without --text only checks the connection: no capture backend,
+    // no input hooks; the fake ones stand in and no frame is sent. It still
+    // proves the token of the brain this run started.
+    let result = if a.text.is_none() {
+        let backends = fakes::backends(None).0;
+        let hooks = RunHooks {
+            owner_token,
+            ..RunHooks::fake()
+        };
+        runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
+    } else {
+        real(a, owner_token, print)
+    };
+    match &mut started {
+        // The brain this run started: if it died, its own output says why.
+        Some(b) => result.map_err(|e| match b.exited() {
+            Some(why) => format!("{e}\n{why}"),
+            None => e,
+        }),
+        None => result.map_err(explain),
+    }
+}
+
+/// "cannot reach the brain" alone does not say what to do: add how to start
+/// one. Only for a brain this run did not start.
+pub fn explain(error: String) -> String {
+    if error.starts_with("cannot reach the brain:") {
+        format!("{error}\n{}", brain::START_HINT)
+    } else {
+        error
+    }
+}
+
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -83,15 +141,20 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
+        // What is shared, printed once the user said yes.
+        consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
+        consent: Some(Gate::terminal(a.yes)),
+        owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }
@@ -99,6 +162,12 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_name_reports_the_package_release() {
+        let release = CLIENT_NAME.strip_prefix("freefall-windows/").unwrap();
+        assert!(release.split('.').eq(env!("CARGO_PKG_VERSION").split('.').take(2)));
+    }
 
     #[test]
     fn the_disclosure_names_what_is_shared() {
@@ -114,10 +183,21 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_brain_says_how_to_start_one() {
+        let refused = "cannot reach the brain: connection refused (os error 10061)".to_string();
+        let explained = explain(refused.clone());
+        assert!(explained.starts_with(&refused));
+        assert!(explained.contains("freefall-brain.cmd"), "{explained}");
+        assert!(explained.contains("--port"), "{explained}");
+        let other = "handshake failed: bad response".to_string();
+        assert_eq!(explain(other.clone()), other);
+    }
+
+    #[test]
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

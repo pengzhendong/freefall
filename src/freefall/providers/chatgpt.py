@@ -124,6 +124,41 @@ INSTALL_HINT = (
     "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
     "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
 )
+MODEL_NOT_ON_PLAN = re.compile(r"model_not_found|model is not supported|model[^.]{0,80}does not exist", re.I)
+
+
+def codex_error(prefix: str, err: Any, model: str | None) -> str:
+    """Codex's error in plain words. Codex often passes the API's JSON body
+    on as its message; the readable part is the inner message, which a
+    200-character cut of the raw JSON can lose. A model the ChatGPT plan does
+    not offer gets a next step: `model` is the name Freefall asked for, "" when
+    it asked for none (Codex then uses the model from its own settings), and
+    None when the caller does not know."""
+    raw = str((err.get("message") if isinstance(err, dict) else None) or "unknown")
+    text, code = raw, ""
+    start = raw.find("{")
+    if start >= 0:
+        try:
+            body, _ = json.JSONDecoder().raw_decode(raw[start:])
+        except ValueError:
+            body = None
+        inner = body.get("error") if isinstance(body, dict) else None
+        inner = inner if isinstance(inner, dict) else body if isinstance(body, dict) else {}
+        if isinstance(inner.get("message"), str) and inner["message"].strip():
+            text = (raw[:start].strip(" :") + ": " if raw[:start].strip(" :") else "") + inner["message"].strip()
+            code = str(inner.get("code") or "")
+    out = f"{prefix}: {text[:300]}"
+    if code == "model_not_found" or MODEL_NOT_ON_PLAN.search(raw):
+        if model:
+            out += f' Freefall asked Codex for "{model[:80]}". Set the model to "default" so Codex picks one your ChatGPT plan includes.'
+        elif model == "":
+            out += (
+                ' Freefall asked for no model, so Codex used the model in its own settings (the "model" line in'
+                " ~/.codex/config.toml). Remove that line or set a model your ChatGPT plan includes."
+            )
+        else:
+            out += ' Set the model to "default", and check the "model" line in ~/.codex/config.toml.'
+    return out
 
 
 # ------------------------------------------------------------------ finding the CLI
@@ -594,7 +629,7 @@ class CodexClient:
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
-            raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")
+            raise ProviderError(codex_error(f"Codex {method} failed", err, None))
         return msg.get("result")
 
     async def reply(self, request: dict, result: Any = None, error: dict | None = None) -> None:
@@ -651,6 +686,12 @@ async def shared_client(
         except BaseException:
             await client.close()
             raise
+        if not client.account:
+            # A signed-out app-server is never kept: it read the login once at
+            # start, so after `codex login` the next request must start a new
+            # one to see it (public #1533).
+            await client.close()
+            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 
@@ -862,7 +903,7 @@ class ChatGPTProvider:
                     self.timing.output_tokens = last.get("outputTokens", self.timing.output_tokens)
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
-                    raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                    raise ProviderError(codex_error("Codex error", err, self.model))
                 elif method == "error":
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
@@ -877,7 +918,7 @@ class ChatGPTProvider:
                     t = params.get("turn") or {}
                     if t.get("status") == "failed":
                         err = t.get("error") or {}
-                        raise ProviderError(f"Codex turn failed: {str(err.get('message') or 'unknown')[:200]}")
+                        raise ProviderError(codex_error("Codex turn failed", err, self.model))
                     break
             if not sent_lines and "".join(text).strip():
                 # The model wrote its lines as chat text: the parser and the

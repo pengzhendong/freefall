@@ -165,7 +165,7 @@ public struct StackedWindow: Equatable, Sendable {
 
 /// A process instance: pid plus kernel start time. A pid alone can be reused
 /// by an unrelated app after the target exits; the start time cannot.
-public struct ProcessIdentity: Equatable, Sendable {
+public struct ProcessIdentity: Hashable, Sendable {
     public var pid: Int32
     public var startSec: Int
     public var startUsec: Int

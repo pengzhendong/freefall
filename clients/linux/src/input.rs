@@ -106,12 +106,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scroll_commands_keep_the_page_direction() {
+        // Public #322: `scroll X Y DX DY` is in screenshot pixels, DY > 0
+        // down. 120 px (the brain's NOTCH_PX) are one click.
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 128.0, 96.0],
+            frame: [128, 96],
+        };
+        let scroll = |s: &str| ops(&plan(&parse(s).unwrap(), &map).unwrap()).unwrap();
+        assert_eq!(
+            scroll("scroll 64 48 0 360")[1..],
+            [Op::Scroll { x_button: 5, count: 3 }]
+        );
+        assert_eq!(
+            scroll("scroll 64 48 80 -120")[1..],
+            [
+                Op::Scroll { x_button: 4, count: 1 },
+                Op::Scroll { x_button: 7, count: 1 },
+            ]
+        );
+        assert_eq!(scroll("scroll 64 48 0 3")[1..], [Op::Scroll { x_button: 5, count: 1 }]);
+        assert_eq!(
+            scroll("scroll 64 48 -80000 0")[1..],
+            [Op::Scroll {
+                x_button: 6,
+                count: 100
+            }]
+        );
+    }
+
+    #[test]
     fn events_to_ops() {
         let ev = vec![
             PlannedEvent::MouseMove { x: 10.5, y: 20.5 },
             PlannedEvent::MouseDown { button: Button::Left },
             PlannedEvent::MouseUp { button: Button::Left },
-            PlannedEvent::Scroll { dx: 0, dy: 2 },
+            PlannedEvent::Scroll { dx: 0, dy: -6 },
             PlannedEvent::KeyDown { key: "ctrl".into() },
             PlannedEvent::KeyUp { key: "ctrl".into() },
             PlannedEvent::Unicode { text: "é\n".into() },

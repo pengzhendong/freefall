@@ -5,10 +5,13 @@
 #   Freefall-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
 #   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
 #                                   pinned python.org embeddable Python, signed by the PSF)
-# The DMG is ad-hoc signed until the signing secrets exist in the `release`
-# environment (MACOS_CERT_P12 as base64, MACOS_CERT_PASSWORD, MACOS_SIGN_ID);
-# notarization runs only when NOTARY_KEY (the .p8 text), NOTARY_KEY_ID and
-# NOTARY_ISSUER exist there too.
+# The DMG is ad-hoc signed and not notarized until five secrets exist in the
+# `release` environment: MACOS_CERT_P12 (base64 of the Developer ID
+# Application .p12), MACOS_CERT_PASSWORD, NOTARY_KEY (the App Store Connect
+# .p8 text), NOTARY_KEY_ID and NOTARY_ISSUER. With all five, the app and the
+# DMG are signed with the hardened runtime, notarized and stapled. Some but not
+# all of them fails the job. MACOS_SIGN_ID is optional: without it the
+# identity is the one Developer ID Application certificate in the .p12.
 name: Release
 
 on:
@@ -26,17 +29,62 @@ env:
   RUST_TOOLCHAIN: "1.98.1"
 
 jobs:
+  # A tag must name the version the tree says (pyproject.toml, which
+  # tests/test_version.py ties to every other copy). Otherwise the MSI takes
+  # the tag's version while the app and the brain report the old one, and the
+  # Mac updater keeps offering the release it is already running.
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is v<pyproject.toml version>
+        run: |
+          want="v$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml ($want): bump the version files before tagging"
+            exit 1
+          fi
+
   dmg:
     name: dmg
+    needs: version
     runs-on: macos-latest
     timeout-minutes: 90
     # The signing and notary secrets live in this environment only (Settings,
     # Environments, release), so no other job or workflow can read them.
     environment: release
     env:
-      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.MACOS_SIGN_ID != '' }}
+      HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
       HAS_NOTARY: ${{ secrets.NOTARY_KEY != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER != '' }}
     steps:
+      # A half-configured environment would ship a build that is signed but
+      # blocked by Gatekeeper, or quietly unsigned: refuse it instead.
+      - name: Signing secrets are all set or all absent
+        env:
+          SET_CERT_P12: ${{ secrets.MACOS_CERT_P12 != '' }}
+          SET_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
+          SET_NOTARY_KEY: ${{ secrets.NOTARY_KEY != '' }}
+          SET_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID != '' }}
+          SET_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER != '' }}
+        run: |
+          set=""; missing=""
+          for name in CERT_P12 CERT_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+            secret="$name"
+            case "$name" in CERT_*) secret="MACOS_$name" ;; esac
+            if [ "$(printenv "SET_$name")" = true ]; then set="$set $secret"; else missing="$missing $secret"; fi
+          done
+          if [ -z "$set" ]; then
+            echo "::notice::no signing secrets in the release environment: the DMG is ad-hoc signed and not notarized"
+          elif [ -n "$missing" ]; then
+            echo "::error::signing secrets are only partly set. Missing:$missing. Set all five or none."
+            exit 1
+          else
+            echo "signing and notary secrets: all five set"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -53,6 +101,7 @@ jobs:
         env:
           CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
         run: |
           kc="$RUNNER_TEMP/signing.keychain-db"
           kcpw="$(uuidgen)"
@@ -64,6 +113,19 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
           security list-keychains -d user -s "$kc" login.keychain-db
           rm -f "$RUNNER_TEMP/cert.p12"
+          # The identity: MACOS_SIGN_ID when set, else the one Developer ID
+          # Application certificate the .p12 holds (its name is not a secret).
+          if [ -z "$SIGN_ID" ]; then
+            SIGN_ID="$(security find-identity -p codesigning "$kc" \
+              | sed -n 's/^ *[0-9][0-9]*) [0-9A-F]* "\(Developer ID Application: .*\)"$/\1/p' | sort -u)"
+            n="$(printf '%s' "$SIGN_ID" | grep -c . || true)"
+            if [ "$n" != 1 ]; then
+              echo "::error::MACOS_CERT_P12 holds $n Developer ID Application identities, expected 1 (or set MACOS_SIGN_ID)"
+              exit 1
+            fi
+          fi
+          echo "signing as: $SIGN_ID"
+          echo "FREEFALL_SIGN_ID=$SIGN_ID" >> "$GITHUB_ENV"
       - name: Notary key file
         if: steps.has.outputs.dmg == 'true' && env.HAS_SIGNING == 'true' && env.HAS_NOTARY == 'true'
         env:
@@ -74,8 +136,9 @@ jobs:
           echo "FREEFALL_NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
       - name: Build Freefall.dmg (ad-hoc unless signing secrets exist)
         if: steps.has.outputs.dmg == 'true'
+        # FREEFALL_SIGN_ID comes from the keychain step, which runs only with the
+        # signing secrets; without it build_dmg.sh signs ad hoc.
         env:
-          FREEFALL_SIGN_ID: ${{ env.HAS_SIGNING == 'true' && secrets.MACOS_SIGN_ID || '' }}
           FREEFALL_NOTARY_KEY_ID: ${{ env.HAS_NOTARY == 'true' && secrets.NOTARY_KEY_ID || '' }}
           FREEFALL_NOTARY_ISSUER: ${{ env.HAS_NOTARY == 'true' && secrets.NOTARY_ISSUER || '' }}
         run: scripts/build_dmg.sh
@@ -97,11 +160,12 @@ jobs:
       - name: Remove the keychain and key
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/notary.p8"
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
           if [ -f "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
 
   appimage:
     name: appimage
+    needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -142,6 +206,7 @@ jobs:
 
   msi:
     name: msi
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -164,6 +229,10 @@ jobs:
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
           clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
+          # What the package ships: launchers, Start menu entry, PATH, setup
+          # pages (the v0.2.0 MSI had none of the first or the last two).
+          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Freefall-$version-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           # Install it on this runner, check what a user sees, and remove it.
           clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Freefall-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
@@ -177,7 +246,7 @@ jobs:
 
   release:
     name: draft-release
-    needs: [dmg, appimage, msi]
+    needs: [version, dmg, appimage, msi]
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

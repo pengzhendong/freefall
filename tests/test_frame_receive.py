@@ -44,7 +44,7 @@ def test_heartbeat_reuses_only_the_jpeg(session):
     assert (latest.width, latest.height) == (160, 90)
     assert latest.jpeg is first.jpeg and latest.jpeg == jpeg
     assert first.meta == {"client_ts": 0.25, "display": 0}
-    assert latest.meta == {"client_ts": 0.5, "display": 3, "changed_rect": []}
+    assert latest.meta == {"client_ts": 0.5, "display": 3, "changed_rect": [], "meta_received": True}
     assert (session.ring.changes, session.ring.last_changed_t) == (1, 10.0)
 
 

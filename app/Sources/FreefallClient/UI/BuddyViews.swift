@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The Drop: a circle (r 9, centre 16,16 in a 28 pt box) with a tangent point
@@ -198,11 +199,11 @@ public struct ConfirmPill: View {
     public let remaining: Double
     public let total: Double
     public var hovering = false
-    public var onApprove: () -> Void
+    public var onApprove: (BuddyModel.ConfirmSource) -> Void
     public var onCancel: () -> Void
 
     public init(summary: String, remaining: Double, total: Double, hovering: Bool = false,
-                onApprove: @escaping () -> Void, onCancel: @escaping () -> Void)
+                onApprove: @escaping (BuddyModel.ConfirmSource) -> Void, onCancel: @escaping () -> Void)
     {
         self.summary = summary
         self.remaining = remaining
@@ -229,9 +230,10 @@ public struct ConfirmPill: View {
             Button("Cancel", action: onCancel)
                 .buttonStyle(PillTextButton(color: Theme.Palette.ink, filled: true))
                 .keyboardShortcut(.cancelAction)
-            Button("Now", action: onApprove)
+            // No Return shortcut: a Return still on its way from the agent's
+            // own typed line must never approve. Esc still cancels.
+            Button("Now") { onApprove(Self.buttonSource()) }
                 .buttonStyle(PillTextButton(color: Theme.Palette.canopy, filled: false))
-                .keyboardShortcut(.defaultAction)
         }
         .padding(.leading, 6)
         .padding(.trailing, 6)
@@ -241,7 +243,15 @@ public struct ConfirmPill: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Freefall wants to \(summary.lowercased()) in \(secs) seconds")
         .accessibilityAction(named: "Cancel", onCancel)
-        .accessibilityAction(named: "Do it now", onApprove)
+        .accessibilityAction(named: "Do it now") { onApprove(.accessibility) }
+    }
+
+    /// A click, or a key on the focused button (full keyboard access).
+    static func buttonSource() -> BuddyModel.ConfirmSource {
+        switch (NSApp as NSApplication?)?.currentEvent?.type {
+        case .keyDown?, .keyUp?: return .key
+        default: return .click
+        }
     }
 }
 

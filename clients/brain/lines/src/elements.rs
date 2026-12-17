@@ -12,6 +12,8 @@
 
 use serde_json::{Map, Value};
 
+use std::collections::HashSet;
+
 use freefall_pycompat::text::{is_format_char, is_printable, is_printable_char, len, lower, prefix, round, squash};
 
 use crate::commands::{element_name, quote};
@@ -196,6 +198,7 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         _ => return Err("invalid or oversized element list"),
     };
     let mut out: Vec<(i64, Map<String, Value>)> = vec![];
+    let mut seen: HashSet<i64> = HashSet::new();
     for e in els {
         let e = e.as_object().ok_or("invalid element")?;
         let n = int(e.get("n"));
@@ -205,7 +208,7 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
             return Err("invalid element");
         };
         let (x, y, ew, eh) = (*x, *y, *ew, *eh);
-        if n < 1 || out.iter().any(|(k, _)| *k == n) {
+        if n < 1 || !seen.insert(n) {
             return Err("invalid element");
         }
         let (cx, cy) = (x + ew.div_euclid(2), y + eh.div_euclid(2));
@@ -331,6 +334,24 @@ mod tests {
         );
         assert_eq!(t.lines("norm1000", 1), vec!["#1 button \"Send\" @75,67".to_string()]);
         assert_eq!(t.state_text(40), "button \"Send\"; textfield = \"a b\"");
+    }
+
+    #[test]
+    fn duplicate_numbers_are_refused_even_when_the_first_is_offscreen() {
+        let onscreen = json!({"n": 1, "role": "AXButton", "title": "Save", "x": 10, "y": 10, "w": 40, "h": 20});
+        let offscreen_first = json!({"n": 1, "role": "AXButton", "title": "Save", "x": -50, "y": 10, "w": 40, "h": 20});
+        for first in [&offscreen_first, &onscreen] {
+            let d = obj(json!({
+                "table": "t", "frame_seq": 1, "frame": [400, 300],
+                "elements": [first, onscreen],
+            }));
+            assert_eq!(parse_table(&d), Err("invalid element"));
+        }
+        let single = obj(json!({
+            "table": "t", "frame_seq": 1, "frame": [400, 300],
+            "elements": [onscreen],
+        }));
+        assert!(parse_table(&single).is_ok());
     }
 
     #[test]

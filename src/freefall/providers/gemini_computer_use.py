@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
+from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .gemini import _drop_thinking_for_retry, default_thinking
 
@@ -393,7 +394,9 @@ def build_payload(
         ]
         request_tools.append({"functionDeclarations": decls})
 
-    gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
+    # Thinking counts against maxOutputTokens (providers/gemini.output_budget).
+    level = {"thinkingLevel": thinking_level} if thinking_level else None
+    gen_cfg: dict[str, Any] = {"maxOutputTokens": output_budget(max_tokens, level)}
     if thinking_level:
         gen_cfg["thinkingConfig"] = {"thinkingLevel": thinking_level}
 
@@ -489,7 +492,12 @@ class GeminiComputerUseProvider:
 
             try:
                 async for event in sse_json(
-                    url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
+                    url,
+                    headers=headers,
+                    payload=payload,
+                    timing=self.timing,
+                    base_url=self.base_url,
+                    model_spec=self.name,
                 ):
                     if "error" in event:
                         status = event["error"].get("status") or event["error"].get("code") or "unknown"

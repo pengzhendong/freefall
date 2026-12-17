@@ -68,15 +68,20 @@ class TaskStore:
 
     def add(self, title: str, activate: bool = False) -> Task:
         now = time.time()
+        # The id first: if asking for it fails, nothing has changed yet, and the
+        # active task stays active (public #1178 review: a failed id used to
+        # leave the active task queued in an open transaction the next write
+        # committed).
+        new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
-        if activate or self.active() is None:
-            self._deactivate()
-            status = "active"
-        cur = self.db.execute(
-            "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
-            (self.next_id() if self.next_id else None, title, status, now, now),  # None: AUTOINCREMENT
-        )
-        self.db.commit()
+        with self.db:  # one transaction: both changes, or neither
+            if activate or self.active() is None:
+                self._deactivate()
+                status = "active"
+            cur = self.db.execute(
+                "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
+                (new_id, title, status, now, now),
+            )
         self.log("task_add", title, cur.lastrowid)
         return Task(cur.lastrowid, title, status)
 

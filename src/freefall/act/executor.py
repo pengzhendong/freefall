@@ -17,6 +17,17 @@ from .mapping import Mapping
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
 
 
+def type_refusal(n: int, limit: int) -> str | None:
+    """Why a type line of `n` characters is refused where one line types at
+    most `limit`, else None."""
+    if n <= limit:
+        return None
+    return (
+        f"type of {n} characters refused: this computer types at most {limit} characters in one "
+        f"type line. Nothing was typed. Split the text into type lines of at most {limit} characters each."
+    )
+
+
 @dataclass
 class ExecResult:
     command: Command
@@ -59,6 +70,15 @@ class Executor:
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res
+        limit = getattr(self.backend, "max_type_chars", None)
+        if cmd.verb == "type" and limit is not None:
+            # A backend that types one character at a time (Windows, public
+            # #1260) takes at most `limit` per line, as the Windows client.
+            # The brain refuses such a line first (Brain.refuses) and goes on;
+            # this is the backstop for any other caller.
+            res.error = type_refusal(len(cmd.args.get("text", "")), limit)
+            if res.error:
+                return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))

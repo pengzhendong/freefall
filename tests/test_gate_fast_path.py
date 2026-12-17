@@ -103,7 +103,7 @@ def test_anything_else_still_asks_the_decider(element):
         assert not v.fast and calls == 1, (element, line)
 
 
-# Every name code-keeper's review found taking the fast path, then the same
+# Every name the review found taking the fast path, then the same
 # field kinds in each language of the offline check.
 REVIEW_NAMES = [
     "Kartennummer",
@@ -210,7 +210,7 @@ LANGUAGE_NAMES = {
     ],
     "ko": ["카드", "코드", "사용자 이름", "비밀번호", "핀 번호", "보안 코드", "일회용 비밀번호", "인증 코드"],
 }
-# Code-keeper's second review: one field name per stem it found missing.
+# The second review: one field name per stem it found missing.
 SECOND_REVIEW_NAMES = [
     "Clave",  # es password
     "Sifre",  # tr password, without and with the cedilla

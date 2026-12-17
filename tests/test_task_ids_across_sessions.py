@@ -1,4 +1,5 @@
-"""MCP status polling across an app reconnect (public #1039).
+"""MCP status polling across an app reconnect (public #1039) and a brain
+process restart (public #1159).
 
 `freefall_run_task` returns a task id and the caller polls
 `freefall_task_status` with it. Task ids used to start again at 1 in every app
@@ -6,6 +7,11 @@ session, so after the app reconnected, an old id could answer for a newer task
 of the new session, even one with the same title. Ids are now unique for the
 life of the brain (one counter in the Hub shared by every session), and an id
 from an earlier session is an unknown task, never another one.
+
+Across a brain process restart the counter also used to start at 1 again, so
+an MCP client that stayed alive while the brain restarted could get a newer
+task for an old id. Each brain process now starts its ids in its own numeric
+block, so an old id is still unknown after the restart.
 
 Offline, after the reporter's check: one Hub, real WebSocket sessions one
 after the other, the MCP control path (Hub.control, what the MCP bridge
@@ -17,7 +23,7 @@ import json
 from contextlib import asynccontextmanager
 
 from test_server import send, until
-from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 from freefall.config import Config
 from freefall.server import Hub
@@ -53,7 +59,7 @@ async def app_session(hub, tmp, name):
     """The app connected: one session for as long as the block runs."""
     before = set(hub.sessions)
     async with ws_connection(hub.websocket, f"{tmp}/{name}") as ws:
-        await send(ws, "session.create", mode="dry-run", modes=["dry-run"], owner_token=APP_OWNER_TOKEN)
+        await send(ws, "session.create", mode="dry-run", modes=["dry-run"], **owner_fields())
         await until(ws, "session.created", brain="freefall/0.2")
         (s,) = set(hub.sessions) - before
         yield ws, s
@@ -120,6 +126,43 @@ def test_two_connected_apps_are_still_refused():
             assert await control(h, op="task_status", id=ta.id) == {"offline": True}
 
     asyncio.run(run())
+
+
+def test_an_id_from_before_a_brain_restart_never_answers_for_a_newer_task():
+    async def run():
+        with socket_dir() as tmp:
+            # First brain process: client A starts and stops a task.
+            old = hub()
+            async with app_session(old, tmp, "a") as (_, a):
+                first = a.tasks.add("Open the report", activate=True)
+                a.stopped.add(first.id)
+                status = await control(old, op="task_status", id=first.id)
+                assert status["value"]["state"] == "stopped"
+                assert status["value"]["task_id"] == first.id
+            # The brain exits and a new process starts on the same control path.
+            fresh = hub()
+            async with app_session(fresh, tmp, "a") as (_, b):
+                # Client B's first task, with the same title, gets a new id.
+                second = b.tasks.add("Open the report", activate=True)
+                assert second.id != first.id
+                b.tasks.done(second.id)
+                # Client A never saw the offline interval; its old id must not
+                # answer for B's finished task.
+                gone = await control(fresh, op="task_status", id=first.id)
+                assert gone == {"error": "unknown task: not started in this app session"}
+                mine = await control(fresh, op="task_status", id=second.id)
+                assert mine["value"]["state"] == "done" and mine["value"]["task_id"] == second.id
+
+    asyncio.run(run())
+
+
+def test_hubs_get_numeric_json_safe_ids_from_separate_ranges():
+    a, b = hub(), hub()
+    ids_a = [a.task_ids() for _ in range(3)]
+    ids_b = [b.task_ids() for _ in range(3)]
+    assert all(isinstance(i, int) and 0 < i < 2**53 for i in ids_a + ids_b)
+    assert ids_a == sorted(ids_a) and ids_b == sorted(ids_b)
+    assert set(ids_a).isdisjoint(ids_b)
 
 
 def test_a_store_without_the_brain_counter_still_counts_from_one(tmp_path):

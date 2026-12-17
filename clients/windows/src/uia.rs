@@ -63,6 +63,12 @@ pub mod property {
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
+    pub const CLASS_NAME: i32 = 30012;
+    /// WindowPattern.IsModal.
+    pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// Windows 10 1809 and later; added to the cache request when the
+    /// system knows it (an older one refuses the id).
+    pub const IS_DIALOG: i32 = 30174;
 
     pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
@@ -74,6 +80,22 @@ pub mod property {
         HELP_TEXT,
         IS_PASSWORD,
     ];
+
+    /// Cached too, each only when the system accepts it: they tell a dialog
+    /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
+    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+}
+
+/// The window class of a classic Win32 dialog box (MessageBox, the common
+/// dialogs, DialogBox).
+pub const DIALOG_CLASS: &str = "#32770";
+
+/// A dialog or alert: UIA's IsDialog (set by apps and browsers for
+/// role="dialog" and role="alertdialog"), a modal window (WindowPattern
+/// IsModal), or a classic Win32 dialog box window. Its name and text are the
+/// `dialog` of every element in it.
+pub fn is_dialog(e: &UiaElement) -> bool {
+    e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
 }
 
 /// Longest field value put in an element table.
@@ -121,6 +143,12 @@ pub struct UiaElement {
     pub process_id: u32,
     /// BoundingRectangle mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// UIA_ClassNamePropertyId.
+    pub class_name: String,
+    /// UIA_IsDialogPropertyId.
+    pub is_dialog: bool,
+    /// UIA_WindowIsModalPropertyId.
+    pub is_modal: bool,
     pub children: Vec<UiaElement>,
 }
 
@@ -146,6 +174,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
+        dialog: !e.is_password && is_dialog(e),
         children: if e.is_password {
             Vec::new()
         } else {
@@ -331,6 +360,62 @@ mod tests {
     }
 
     #[test]
+    fn a_button_in_a_dialog_carries_its_text() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, rect| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect,
+            ..Default::default()
+        };
+        type Mark = fn(&mut UiaElement);
+        let dialogs: [(&str, Mark); 4] = [
+            ("IsDialog", |d| d.is_dialog = true),
+            ("modal window", |d| d.is_modal = true),
+            ("Win32 dialog box", |d| d.class_name = DIALOG_CLASS.into()),
+            ("pane with IsDialog (a web dialog)", |d| {
+                d.control_type = 50033; // Pane
+                d.is_dialog = true;
+            }),
+        ];
+        for (what, mark) in dialogs {
+            let mut d = el(control::WINDOW, "Delete report?", [50, 50, 300, 200]);
+            mark(&mut d);
+            d.children = vec![
+                el(control::TEXT, "This cannot be undone.", [60, 60, 200, 20]),
+                el(control::BUTTON, "OK", [60, 150, 50, 20]),
+            ];
+            let mut main = el(control::WINDOW, "Reports", [0, 0, 400, 300]);
+            main.children = vec![el(control::BUTTON, "New", [10, 10, 50, 20]), d];
+            let (table, _) = element_table(&[to_ax(&main, &start)], me, [400, 300]);
+            let dialog = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                dialog("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{what}"
+            );
+            assert_eq!(dialog("New"), None, "{what}: outside the dialog");
+        }
+        // An ordinary window, and a pane that only has the dialog class name, are not dialogs.
+        let mut pane = el(50033, "x", [0, 0, 1, 1]);
+        pane.class_name = DIALOG_CLASS.into();
+        assert!(!is_dialog(&el(control::WINDOW, "Reports", [0, 0, 1, 1])) && !is_dialog(&pane));
+    }
+
+    #[test]
     fn rects_map_into_the_frame() {
         // A 2560-wide region shown in a 1280-wide frame, offset by its origin.
         assert_eq!(
@@ -498,7 +583,7 @@ mod tests {
         assert!(!reads_value(control::DOCUMENT, false, false), "documents can be huge");
         assert_eq!(clip_value(&"x".repeat(500)).len(), MAX_VALUE_CHARS);
         assert!(
-            !property::CACHED.contains(&30045),
+            !property::CACHED.contains(&30045) && !property::DIALOG.contains(&30045),
             "the value is never in the cache request"
         );
     }

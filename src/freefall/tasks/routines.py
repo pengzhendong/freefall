@@ -14,6 +14,14 @@ from ..safety.gate import SENSITIVE_FIELD, SafetyGate, fast_name_ok
 MAX_STEPS = 40
 
 
+class RoutineError(ValueError):
+    """A routine this build cannot replay, naming the entry and the reason.
+
+    A ValueError, as before, so a caller that already refuses one still does;
+    the message says which routine and which part of it.
+    """
+
+
 def _public_line(value: Any, limit: int) -> bool:
     return (
         isinstance(value, str)
@@ -64,25 +72,34 @@ class Step:
         return result
 
     @classmethod
-    def read(cls, data: dict, request: str) -> Step:
+    def read(cls, data: dict, request: str, where: str = "routine step") -> Step:
         if data == {"action": "plan"}:
             return cls("plan")
         if not isinstance(data, dict):
-            raise ValueError("invalid routine step")
+            raise RoutineError(f"{where}: expected an object, not {type(data).__name__}")
         action, role, label = data.get("action"), data.get("role"), data.get("label")
-        if action not in ("press", "focus", "type", "plan") or not isinstance(role, str) or role not in ACTIONABLE:
-            raise ValueError("invalid routine action or role")
+        if action not in ("press", "focus", "type", "plan"):
+            raise RoutineError(f"{where}: unknown action {action!r}; a step is press, focus, type or plan")
+        if not isinstance(role, str) or role not in ACTIONABLE:
+            raise RoutineError(f"{where}: role {role!r} is not one a routine can replay")
         if not _public_line(label, 200):
-            raise ValueError("invalid routine label")
+            raise RoutineError(f"{where}: the label must be 1-200 printable characters with nothing secret in it")
         step = cls(action, role, label, data.get("word"))
         if action == "type":
             if not _search_field({"role": role, "title": label}):
-                raise ValueError("not a search field")
-            _word(request, step.word)
+                raise RoutineError(f"{where}: {label!r} is not a search field, so a typed word cannot be replayed")
+            try:
+                _word(request, step.word)
+            except ValueError as exc:
+                raise RoutineError(f"{where}: {exc}") from None
         elif "word" in data:
-            raise ValueError("unexpected routine word")
+            raise RoutineError(f"{where}: only a type step carries a word")
         if data != step.payload():
-            raise ValueError("unexpected routine field")
+            extra = sorted(set(data) - set(step.payload()))
+            detail = (
+                f"unexpected field {', '.join(map(repr, extra))}" if extra else "the step does not say what it does"
+            )
+            raise RoutineError(f"{where}: {detail}")
         return step
 
     def resolve(self, table: ElementTable, request: str) -> Command | None:
@@ -116,13 +133,23 @@ class Routine:
         return dict(request=self.request, target=self.target, steps=[step.payload() for step in self.steps])
 
     @classmethod
-    def read(cls, data: dict) -> Routine:
+    def read(cls, data: dict, where: str = "routine") -> Routine:
         if not isinstance(data, dict) or set(data) != {"request", "target", "steps"}:
-            raise ValueError("invalid routine")
+            raise RoutineError(f"{where}: a plan holds exactly request, target and steps")
         request, target, steps = data["request"], data["target"], data["steps"]
-        if not _valid_goal(request, target) or not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
-            raise ValueError("invalid routine")
-        return cls(request, target, tuple(Step.read(step, request) for step in steps))
+        if not _public_line(request, 512):
+            raise RoutineError(f"{where}: the request must be 1-512 printable characters with nothing secret in it")
+        if any(SENSITIVE_FIELD.search(r) for r in readings(request)):
+            raise RoutineError(f"{where}: the request reads like it holds a secret, so it is never saved")
+        if not _public_line(target, 256):
+            raise RoutineError(f"{where}: the target must be 1-256 printable characters with nothing secret in it")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+            raise RoutineError(f"{where}: a plan needs 1-{MAX_STEPS} steps")
+        return cls(
+            request,
+            target,
+            tuple(Step.read(step, request, where=f"{where} step {k}") for k, step in enumerate(steps, 1)),
+        )
 
 
 @dataclass

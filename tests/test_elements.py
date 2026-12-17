@@ -292,6 +292,80 @@ def test_element_command_cannot_bypass_confirmation(approved):
     asyncio.run(run())
 
 
+CONFIRM = dict(
+    n=5,
+    role="AXButton",
+    title="Confirm",
+    id="confirm-send",
+    x=44,
+    y=60,
+    w=40,
+    h=16,
+    dialog="Send this message?",
+    layer="dialog",
+)
+
+
+async def _refused(ws, work, line):
+    """The act asks before `line` reaches the client; refuse it."""
+    q = await until(ws, "confirm.request")  # asserts no computer.commands went out first
+    assert line in q["summary"]
+    await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+    assert "denied" in (await work)[-1]
+
+
+def test_direct_pixel_click_on_send_asks_with_the_local_decider():
+    # A direct command (MCP act, Live act) has no task words for the offline
+    # decider to score: the element under the point is what the gate reads.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            await asyncio.sleep(0.05)
+            await _refused(ws, asyncio.create_task(s.call("act", lines=["click 19 68"])), "click 19 68")
+            # A harmless target still runs without asking.
+            work = asyncio.create_task(s.call("act", lines=["click 105 18"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "click 105 18"
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            assert "ok" in (await work)[-1]
+
+    asyncio.run(run())
+
+
+def test_direct_click_waits_for_the_table_of_its_frame():
+    # The client sends the table just after the frame. A direct click judged
+    # against the older table (no Send in it) ran without asking.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, table="t0", seq=16))
+            await asyncio.sleep(0.05)
+            work = asyncio.create_task(s.call("act", lines=["click 19 68"]))
+            await asyncio.sleep(0.05)
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, seq=17))
+            await _refused(ws, work, "click 19 68")
+
+    asyncio.run(run())
+
+
+def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
+    # The batch's first line opens "Send this message?"; its Confirm is judged
+    # against the table read after that line, not the one the batch began with.
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            await asyncio.sleep(0.05)
+            work = asyncio.create_task(s.call("act", lines=["click 105 18", "click 64 68"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "click 105 18"
+            await ws.send(frame(seq=18))
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH, CONFIRM, table="t2", seq=18))
+            await asyncio.sleep(0.05)
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            await _refused(ws, work, "click 64 68")
+
+    asyncio.run(run())
+
+
 def test_denied_element_text_never_reaches_the_client():
     async def run():
         async with client() as (ws, s):
@@ -421,3 +495,13 @@ def test_client_clock_mapping_needs_both_clocks():
     assert client_to_session(None, f) is None
     assert client_to_session(4.5, None) is None
     assert client_to_session(4.5, Frame(b"", 1, 1, 10.0)) is None
+
+
+def test_duplicate_numbers_reject_even_when_the_first_is_offscreen():
+    onscreen = dict(n=1, role="AXButton", title="Save", x=10, y=10, w=40, h=20)
+    offscreen_first = dict(onscreen, x=-50)  # centre x = -30: off the frame, so dropped from the table
+    with pytest.raises(ValueError):
+        table(offscreen_first, onscreen)
+    with pytest.raises(ValueError):
+        table(onscreen, offscreen_first)
+    assert sorted(table(onscreen).elements) == [1]

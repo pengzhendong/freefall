@@ -1,4 +1,4 @@
-"""Gemini Live backend for the always-on session (default: gemini-4-live).
+"""Gemini Live backend for the always-on session (default: gemini-live-1).
 
 Audio and video go in through `realtimeInput`, function calls come back as
 `toolCall` and are answered with `toolResponse`. Built on
@@ -50,6 +50,9 @@ def usage_from(meta: dict[str, Any]) -> Usage:
 
 class GeminiLiveBackend:
     max_fps = 1.0
+    # Gemini Live accepts at most 1 frame per second (docs/providers-gemini.md);
+    # faster frames are dropped by the session, so no faster burst after an act.
+    burst_fps = 1.0
     audio_rate = 16_000  # native rate; the API also resamples other rates
     prefers_crops = False  # frames are a video stream: keep them whole
 
@@ -184,7 +187,7 @@ class GeminiLiveBackend:
 
 def create(model: str, config, **kw) -> GeminiLiveBackend:
     return GeminiLiveBackend(
-        model or "gemini-4-live",
+        model or "gemini-live-1",
         api_key=config.api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
         **kw,

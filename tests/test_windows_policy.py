@@ -1,6 +1,7 @@
 """Exercise Windows command handling on every CI host without touching the desktop."""
 
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +99,16 @@ def test_windows_prompt_preserves_coordinate_space_and_pointer():
     assert "Windows" in text and "ctrl+l" in text and "alt+tab" in text
     assert "Spotlight" not in text and "cmd+" not in text and "macOS" not in text
     assert prompt.GRID_NOTE in text and prompt.POINT_PROMPT in text
+
+
+def test_windows_prompt_teaches_paths_that_type_as_written():
+    # From public #1537 (fiodorov9): a single backslash in type "C:\new\temp"
+    # is a new line and a tab, so the path would press return halfway. The
+    # prompt's own example parses back to the path.
+    text = prompt.system_prompt("norm1000")
+    example = re.search(r'type "C:[^"]*"', text)
+    assert example, "the Windows prompt shows how to type a path"
+    assert parse_line(example.group(0)).args["text"] == r"C:\Users\me\new.txt"
 
 
 def test_windows_capture_never_silently_ignores_exclusions():

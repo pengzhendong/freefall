@@ -3,9 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::AxAction;
+use freefall_client_core::backend::{AxAction, Input};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
+use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
@@ -898,4 +899,146 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
+}
+
+/// Accept a move between refusals. Leave input classification to the session.
+struct OffTargetInput {
+    inner: Box<dyn Input>,
+    error: &'static str,
+}
+
+impl Input for OffTargetInput {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        if matches!(events, [PlannedEvent::MouseMove { .. }]) {
+            self.inner.post(events, mode, target)
+        } else {
+            Err(self.error.into())
+        }
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.inner.release_all()
+    }
+}
+
+fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<MemTransport>, Brain, FakeHandles) {
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, h) = fakes::backends(Some(APP));
+    backends.input = Box::new(OffTargetInput {
+        inner: backends.input,
+        error,
+    });
+    let mut cfg = ClientConfig::new(client);
+    cfg.mode = mode;
+    cfg.drive_consent = mode == Mode::Drive;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    (c, brain, h)
+}
+
+#[test]
+fn background_off_target_window_refusals_get_distinct_local_hints() {
+    let (mut c, mut brain, h) = off_target_session("freefall-windows/0.1", Mode::Background, "off_target_window");
+    let bg = |id: &str, line: &str| json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "background"});
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            bg("p1", "click 10 20"),
+            bg("ok", "move 30 40"),
+            bg("k1", r#"type "search words""#),
+            bg("k2", "press return"),
+            bg("p2", "scroll 20 30 0 1"),
+        ]),
+    );
+    assert_eq!(r.len(), 5);
+    for (res, id) in r.iter().zip(["p1", "ok", "k1", "k2", "p2"]) {
+        assert_eq!(res["cmd_id"], id);
+        assert_eq!(res["ok"], id == "ok");
+        if id == "ok" {
+            assert_eq!(res["observed"]["via"], "pid-events");
+        } else {
+            assert_eq!(res["error"], "off_target_window");
+            assert!(res.get("observed").is_none());
+        }
+    }
+    let pointer = "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
+    let keyboard = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
+    assert_eq!(
+        c.refusal_hints().collect::<Vec<_>>(),
+        [
+            format!("p1: {pointer}"),
+            format!("k1: {keyboard}"),
+            format!("k2: {keyboard}"),
+            format!("p2: {pointer}")
+        ]
+    );
+    assert!(c.log.is_empty() && c.said.is_empty());
+    assert_eq!(h.posted.borrow().len(), 1);
+    assert_eq!(h.released.borrow().len(), 4);
+}
+
+#[test]
+fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures() {
+    let windows = "freefall-windows/0.1";
+    for (client, mode, error) in [
+        ("freefall-linux/0.1", Mode::Background, "off_target_window"),
+        (windows, Mode::Drive, "off_target_window"),
+        (
+            windows,
+            Mode::Background,
+            "off_target_window: the target app is not in front",
+        ),
+        (windows, Mode::Background, "input: blocked part way (fake)"),
+    ] {
+        let (mut c, mut brain, _) = off_target_session(client, mode, error);
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1}]),
+        );
+        assert_eq!(r[0]["error"], error);
+        assert!(c.refusal_hints().next().is_none());
+    }
+
+    let (mut c, mut brain, _) = off_target_session(windows, Mode::Background, "off_target_window");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 99},
+            {"cmd_id": "c2", "line": "press #1", "frame_seq": 1, "element": {"table": "t9", "n": 1}},
+        ]),
+    );
+    assert_eq!(r[0]["error"], "no_frame_mapping");
+    assert_eq!(r[1]["error"], "stale_target");
+    assert!(c.refusal_hints().next().is_none());
+
+    c.cfg.scope = CaptureScope::FullScreen { display: 1 };
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c3", "line": "press return", "frame_seq": 1}]),
+    );
+    assert_eq!(r[0]["error"], "no_target_app");
+    assert!(c.refusal_hints().next().is_none());
 }

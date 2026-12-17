@@ -269,6 +269,9 @@ struct PopoverView: View {
                 if !state.answerIsProblem {  // an error is for reading, never for typing into an app
                     Button("Insert") { state.insertAnswer() }.buttonStyle(SecondaryButton())
                         .help("Types the answer into the field you were in, through the safety checks, in the current mode.")
+                } else {
+                    Button("Copy a report") { state.copyReport() }.buttonStyle(SecondaryButton())
+                        .help(DiagnosticReport.contents)
                 }
                 Spacer()
                 if let note = state.answerNote { Text(note).font(T.caption).foregroundStyle(P.ink2) }

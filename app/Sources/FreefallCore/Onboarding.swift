@@ -125,6 +125,22 @@ public struct OnboardingFlow: Equatable, Sendable {
         }
     }
 
+    /// The first look on the agent page: an instant command ("scroll down")
+    /// in a dry run, before the disclosure and before any permission, so a new
+    /// user sees Freefall work first. It is the one session allowed before the
+    /// consent because nothing can leave the Mac: the app starts its own brain
+    /// on this Mac with the Demo model and no keys, the session captures
+    /// nothing (blank frames, no microphone, no input tap) and the instant
+    /// command runs before any model call. So it is offered only when the app
+    /// can start that brain itself (auto-start on, a local brain address) and
+    /// no session is open; a brain it did not start is never used for it.
+    public static func firstLookAllowed(autoStartBrain: Bool, brainURL: String, sessionOpen: Bool) -> Bool {
+        autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil && !sessionOpen
+    }
+
+    /// The model the first look's brain runs: scripted, no key, no network.
+    public static let firstLookProvider = "Demo"
+
     /// May anything be sent (a frame, audio, a request to the model)? Only
     /// after the share page was shown and with the consent covering everyone.
     public func maySend(_ f: Facts) -> Bool {

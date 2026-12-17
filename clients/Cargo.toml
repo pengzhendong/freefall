@@ -9,7 +9,7 @@ resolver = "3"
 members = ["protocol", "core", "windows", "linux", "brain/pycompat", "brain/gate", "brain/lines"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -30,6 +30,9 @@ tungstenite = { version = "=0.30.0", default-features = false, features = ["hand
 # like Python's re, with a backtrack limit; an exceeded limit denies).
 regex = { version = "=1.13.2", default-features = false, features = ["std", "unicode", "perf"] }
 fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
+# The brain owner token and nonces (the owner proof). Already locked through
+# tungstenite (rand), so it adds no crate.
+getrandom = "=0.4.4"
 
 [profile.release]
 lto = true

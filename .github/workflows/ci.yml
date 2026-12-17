@@ -117,6 +117,8 @@ jobs:
           python -m pip install --disable-pip-version-check -e ".[dev]"
           FREEFALL_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           export FREEFALL_PYTHON
+          # The end to end step below needs it too.
+          echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
@@ -306,4 +308,7 @@ jobs:
         run: |
           $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
+          # What the package ships: launchers, Start menu entry, PATH, setup pages.
+          python -I scripts/ci/check_msi.py tables $msi[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName

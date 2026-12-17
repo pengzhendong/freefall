@@ -9,6 +9,9 @@
 # folder, which needs its own rpath. Extra arguments go to swift test
 # (for example: scripts/test.sh --filter ParserTests).
 set -eu
+# Never the real ai.freefall.app Keychain items: a suite that forgets to set
+# KeychainStore.service still reads and writes a throwaway one.
+export FREEFALL_KEYCHAIN_SERVICE="${FREEFALL_KEYCHAIN_SERVICE:-ai.freefall.tests}"
 cd "$(dirname "$0")/.."
 CLT_FW=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 CLT_LIB=/Library/Developer/CommandLineTools/Library/Developer/usr/lib

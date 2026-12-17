@@ -77,6 +77,33 @@ pub fn bound_trigger(shortcuts: &[(String, String)]) -> Result<String, String> {
         .ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
 }
 
+/// The app id Freefall registers with the portal before binding the stop
+/// shortcut (public #906): GNOME refuses BindShortcuts from an unregistered
+/// host app with "An app id is required". The portal accepts an id only when
+/// a `.desktop` file of that basename is installed, so FREEFALL_APP_ID names
+/// another one (for example the id a package manager gave the AppImage).
+pub const DEFAULT_APP_ID: &str = "ai.freefall.app";
+
+pub fn app_id(env: Option<String>) -> String {
+    env.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_APP_ID.into())
+}
+
+/// Registering is best-effort: portals before xdg-desktop-portal 1.19 have
+/// no Registry, and KDE and wlroots bind shortcuts without one. Only when
+/// binding then fails does the registration error matter, so it is added
+/// to the bind error instead of stopping the monitor on its own.
+pub fn bind_error(err: String, app_id: &str, registered: &Result<(), String>) -> String {
+    match registered {
+        Ok(()) => err,
+        Err(why) => format!(
+            "{err}; registering the portal app id {app_id:?} failed ({why}): install {app_id}.desktop \
+             or set FREEFALL_APP_ID to the id of an installed .desktop file"
+        ),
+    }
+}
+
 /// Two Escape presses at the same instant: the core arbiter's "Esc twice",
 /// which stops everything. How a stop reaches the session through
 /// `RunHooks.user_events`.
@@ -152,6 +179,26 @@ impl ChannelMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_portal_app_id_defaults_and_can_be_overridden() {
+        assert_eq!(app_id(None), DEFAULT_APP_ID);
+        assert_eq!(app_id(Some("  ".into())), DEFAULT_APP_ID);
+        assert_eq!(app_id(Some("io.example.Freefall".into())), "io.example.Freefall");
+    }
+
+    #[test]
+    fn a_failed_registration_is_named_only_when_binding_fails() {
+        // public #906: GNOME refuses BindShortcuts with "An app id is required".
+        let bind = "An app id is required".to_string();
+        assert_eq!(bind_error(bind.clone(), DEFAULT_APP_ID, &Ok(())), bind);
+        let e = bind_error(bind, "ai.freefall.app", &Err("App info not found".into()));
+        assert!(e.starts_with("An app id is required; registering"), "{e}");
+        assert!(
+            e.contains("ai.freefall.app.desktop") && e.contains("FREEFALL_APP_ID"),
+            "{e}"
+        );
+    }
     use freefall_client_core::safety::{Decision, InputArbiter};
 
     #[test]

@@ -16,6 +16,10 @@ from freefall import instant
 
 BROWSER_PHRASES = ["Open the find bar.", "find", "go back", "go forward", "reload", "refresh", "new tab", "atrás"]
 NOT_BROWSERS = [
+    "Tor",
+    "Tor Browser Launcher",
+    "Mullvad",
+    "Mullvad VPN",
     "Xcode",
     "Mail",
     "Visual Studio Code",
@@ -30,6 +34,12 @@ NOT_BROWSERS = [
     None,  # the brain does not know the app (no target, nothing reported)
 ]
 BROWSERS = [
+    "Tor Browser",
+    "Mullvad Browser",
+    "mullvad browser.exe",
+    "LibreWolf",
+    "Floorp",
+    "Waterfox",
     "Safari",
     "Safari Technology Preview",
     "Google Chrome",

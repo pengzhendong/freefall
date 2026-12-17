@@ -61,7 +61,8 @@ step "Release plan: $MODE ($WHY)"
 
 # ---------------------------------------------------------------- app
 step "Freefall.app (release build)"
-FREEFALL_CONFIG=release "$ROOT/app/scripts/bundle.sh"
+# Never a local identity in a DMG for other Macs: ad hoc, or FREEFALL_SIGN_ID.
+FREEFALL_CONFIG=release FREEFALL_SIGNING=adhoc FREEFALL_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
 STAGE="$WORK/stage"
 rm -rf "$STAGE"

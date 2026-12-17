@@ -27,6 +27,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
@@ -255,8 +257,15 @@ pub struct WinCapture {
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
+        let mut session = 0u32;
+        // SAFETY: a plain out-parameter call on this process's own id.
+        let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+            .ok()
+            .map(|_| session);
+        let supported =
+            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
+        if let Some(why) = frame::capture_unavailable(session, supported) {
+            return Err(why);
         }
         let monitors = monitors();
         if monitors.is_empty() {
@@ -323,7 +332,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::downscale(img, frame::MAX_WIDTH);
+        let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,

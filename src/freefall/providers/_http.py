@@ -10,9 +10,26 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from .base import ProviderError, StreamTiming
+from .base import ProviderError, StreamTiming, parse_retry_after
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# A model server on this computer (Ollama, LM Studio, vLLM...) may need well
+# over a minute before its first token on a modest GPU or the CPU, most of it
+# reading a large screenshot (public #1225). Nothing is billed and nothing
+# leaves the machine, so it gets longer; the task's own time limit
+# (max_seconds) still ends a run that takes too long.
+LOCAL_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+
+
+def timeout_for(url: str) -> httpx.Timeout:
+    """LOCAL_TIMEOUT for a loopback server, DEFAULT_TIMEOUT for anything else."""
+    try:
+        host = httpx.URL(url).host
+    except Exception:
+        return DEFAULT_TIMEOUT
+    return LOCAL_TIMEOUT if host and _is_loopback(host) else DEFAULT_TIMEOUT
+
+
 USER_AGENT = "freefall/0.1"
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
@@ -35,7 +52,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
-            timeout=DEFAULT_TIMEOUT,
+            timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
         )
@@ -79,16 +96,33 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
 
 async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
+    saw_data = False
     async for line in resp.aiter_lines():
         if not line:
             yield None
         elif line.startswith("data:"):
             data = line[5:].strip()
+            if not data:
+                continue
+            saw_data = True
             if data == "[DONE]":
                 break
-            if data:
-                yield data
+            yield data
+    if not saw_data:
+        kind = resp.headers.get("content-type", "").split(";")[0] or "no content type"
+        raise ProviderError(f"{resp.url.host} sent no stream events (reply type {kind})")
     yield None
+
+
+def model_not_found_hint(model_spec: str) -> str:
+    """After a 404: which model Freefall asked for, and where that name is
+    set (public #1276: a config model that was not the one used)."""
+    vendor = model_spec.partition(":")[0]
+    return (
+        f' Freefall asked this server for the model "{model_spec}", from the `provider` setting.'
+        " Pick a model the server has: in the app, Settings > Models; in ~/.config/freefall/config.toml,"
+        f' provider = "{vendor}:<model name>".'
+    )
 
 
 async def sse_json(
@@ -98,15 +132,24 @@ async def sse_json(
     payload: dict[str, Any],
     timing: StreamTiming | None = None,
     base_url: str = "",
+    model_spec: str = "",
 ) -> AsyncIterator[dict[str, Any]]:
-    """POST `payload` and yield each SSE `data:` JSON object as it arrives."""
+    """POST `payload` and yield each SSE `data:` JSON object as it arrives.
+    `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
     async with c.stream("POST", url, headers=headers, json=payload) as resp:
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
             body = await resp.aread()
-            raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}")
+            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+            if resp.status_code == 404 and model_spec:
+                text += model_not_found_hint(model_spec)
+            raise ProviderError(
+                text,
+                status=resp.status_code,
+                retry_after=parse_retry_after(resp.headers.get("retry-after")),
+            )
         pending: list[str] = []
         async for data in _sse_data(resp):
             if data is None:
@@ -135,7 +178,11 @@ async def post_json(
     url: str, *, headers: dict[str, str], payload: dict[str, Any], base_url: str = "", timeout: float | None = None
 ) -> dict[str, Any]:
     c = client(base_url or _origin(url))
-    resp = await c.post(url, headers=headers, json=payload, timeout=timeout or DEFAULT_TIMEOUT)
+    resp = await c.post(url, headers=headers, json=payload, timeout=timeout or timeout_for(url))
     if resp.status_code >= 400:
-        raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}")
+        raise ProviderError(
+            f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",
+            status=resp.status_code,
+            retry_after=parse_retry_after(resp.headers.get("retry-after")),
+        )
     return resp.json()

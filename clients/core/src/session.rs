@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
+use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
@@ -22,7 +23,7 @@ use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// `client` in session.create, e.g. "freefall-windows/0.1".
+    /// `client` in session.create, e.g. "freefall-windows/0.2".
     pub client_name: String,
     pub mode: Mode,
     pub scope: CaptureScope,
@@ -31,6 +32,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// The token the launcher started the brain with. Set: `start` sends
+    /// the owner proof and fails unless the brain proves the same token, so
+    /// nothing is captured for a program that only holds the port.
+    pub owner_token: Option<String>,
 }
 
 impl ClientConfig {
@@ -42,7 +47,38 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            owner_token: None,
         }
+    }
+}
+
+/// `start` with an owner token, when the brain did not prove it holds it.
+pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
+     this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
+
+/// The brain's close reason when it serves only the app that started it
+/// (in the brain's server/__init__.py).
+const OWNER_ONLY_REASON: &str = "serves only the app that started it";
+
+/// Said instead of a bare close when another Freefall's brain holds the port.
+pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
+     so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
+     then start Freefall again";
+
+fn closed(reason: Option<String>) -> String {
+    match reason {
+        Some(r) => format!("brain closed the session: {r}"),
+        None => "brain closed the session".into(),
+    }
+}
+
+/// A session refused because another Freefall started the brain gets the
+/// plain words; any other error stays as it is.
+fn another_freefall(error: String) -> String {
+    if error.contains(OWNER_ONLY_REASON) {
+        ANOTHER_FREEFALL.into()
+    } else {
+        error
     }
 }
 
@@ -51,6 +87,37 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
+
+const POINTER_REFUSAL_HINT: &str =
+    "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
+const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
+
+struct InputRefusal {
+    cmd_id: String,
+    hint: &'static str,
+}
+
+/// Only attribute refusals when the plan identifies exactly one input family.
+fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
+    let (mut pointer, mut keys) = (false, false);
+    for e in events {
+        match e {
+            plan::PlannedEvent::MouseMove { .. }
+            | plan::PlannedEvent::MouseDown { .. }
+            | plan::PlannedEvent::MouseUp { .. }
+            | plan::PlannedEvent::Scroll { .. } => pointer = true,
+            plan::PlannedEvent::KeyDown { .. }
+            | plan::PlannedEvent::KeyUp { .. }
+            | plan::PlannedEvent::Unicode { .. } => keys = true,
+            plan::PlannedEvent::Sleep { .. } => {}
+        }
+    }
+    match (pointer, keys) {
+        (true, false) => Some(POINTER_REFUSAL_HINT),
+        (false, true) => Some(KEYBOARD_REFUSAL_HINT),
+        _ => None,
+    }
+}
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
@@ -82,6 +149,8 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Local Windows diagnostics, kept separate from the session log and wire results.
+    refusals: Vec<InputRefusal>,
 }
 
 impl<T: Transport> Client<T> {
@@ -110,6 +179,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            refusals: Vec::new(),
         }
     }
 
@@ -153,7 +223,7 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
-        let create = SessionCreate {
+        let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
             modes,
@@ -167,15 +237,52 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            owner_nonce: None,
+            owner_proof: None,
         };
+        let mut expected = None;
+        if let Some(token) = &self.cfg.owner_token {
+            let nonce = owner::random_hex()?;
+            create.owner_proof = Some(owner::proof(token, owner::Role::App, &nonce));
+            expected = Some(owner::proof(token, owner::Role::Brain, &nonce));
+            create.owner_nonce = Some(nonce);
+        }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
-                return Ok(c);
+        let Some(expected) = expected else {
+            while Instant::now() < deadline {
+                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                if let Some(BrainEvent::SessionCreated(c)) = event {
+                    return Ok(c);
+                }
             }
+            return Err("no session.created from the brain".into());
+        };
+        // Until the brain proves the token, nothing it sends is acted on:
+        // only session.created is read and every other event is dropped (no
+        // command runs, no element table or confirmation reply goes out), as
+        // in the Mac app. A brain started with a token closes a session that
+        // does not prove it; one that does not answer is no more ours.
+        while Instant::now() < deadline {
+            let text = match self.t.recv(deadline - Instant::now()) {
+                Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
+                Ok(Some(Incoming::Text(t))) => t,
+                Ok(Some(Incoming::Closed)) => {
+                    let why = closed(self.t.close_reason());
+                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                }
+                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+            };
+            let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
+                continue;
+            };
+            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+                return Err(NOT_OURS.into());
+            }
+            self.handle(&BrainEvent::SessionCreated(c.clone()))?;
+            return Ok(c);
         }
-        Err("no session.created from the brain".into())
+        Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -292,7 +399,7 @@ impl<T: Transport> Client<T> {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
+            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -457,6 +564,16 @@ impl<T: Transport> Client<T> {
                 let released = self.release_input();
                 if !released.is_empty() {
                     self.log.push(format!("released after a failed post: {released:?}"));
+                }
+                if self.cfg.platform.as_deref() == Some("windows")
+                    && self.cfg.mode == Mode::Background
+                    && e == "off_target_window"
+                    && let Some(hint) = refusal_hint(&events)
+                {
+                    self.refusals.push(InputRefusal {
+                        cmd_id: c.cmd_id.clone(),
+                        hint,
+                    });
                 }
                 Err(e)
             }
@@ -655,11 +772,39 @@ impl<T: Transport> Client<T> {
         };
         self.send(ev::CLIENT_STATE, &state)
     }
+
+    /// The CLI prints these once at exit, after releasing input.
+    pub fn refusal_hints(&self) -> impl Iterator<Item = String> + '_ {
+        self.refusals.iter().map(|r| format!("{}: {}", r.cmd_id, r.hint))
+    }
 }
 
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_hint_needs_one_unambiguous_input_family() {
+        use crate::lines::parse;
+        use crate::plan::plan;
+        let m = Mapping {
+            region: [0.0, 0.0, 10.0, 10.0],
+            frame: [10, 10],
+        };
+        let planned = |l: &str| plan(&parse(l).unwrap(), &m).unwrap();
+        assert_eq!(refusal_hint(&planned("click 1 1")), Some(POINTER_REFUSAL_HINT));
+        assert_eq!(refusal_hint(&planned(r#"type "x""#)), Some(KEYBOARD_REFUSAL_HINT));
+        assert_eq!(refusal_hint(&planned("press a")), Some(KEYBOARD_REFUSAL_HINT));
+        assert_eq!(refusal_hint(&planned("wait 10")), None, "sleeps only");
+        assert_eq!(refusal_hint(&[]), None, "nothing to post");
+        let mixed = [planned("click 1 1"), planned("press a")].concat();
+        assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
     }
 }

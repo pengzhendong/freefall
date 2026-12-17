@@ -45,6 +45,9 @@ def usage_from(u: dict[str, Any]) -> Usage:
 
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
+    # For about 2 s after an act, changed frames (mostly small crops) go out
+    # faster so the model sees the result; keep_images bounds what stays billed.
+    burst_fps = 2.5
     audio_rate = 24_000
     prefers_crops = True
     keep_images = 2

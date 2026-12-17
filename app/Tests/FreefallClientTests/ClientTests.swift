@@ -126,7 +126,7 @@ import Testing
         let (e, poster) = privateDrive(front: { checks += 1; return checks <= 2 ? 42 : 999 })
         let long = String(repeating: "abcdefghij", count: 40)  // several unicode chunks
         let out = e.execute(.type(text: long), mapping: nil)
-        #expect(!out.ok && out.error == Executor.targetChanged)
+        #expect(!out.ok && out.error == Executor.targetChanged && out.via == "pid-events")
         let typed = poster.log.filter { $0.0.kind == .unicode }.compactMap(\.0.text).joined()
         #expect(!typed.isEmpty && typed.count < long.count && long.hasPrefix(typed))
     }
@@ -135,21 +135,162 @@ import Testing
         // cmd goes down while the target is in front; before the next key it is not.
         var checks = 0
         let (e, poster) = privateDrive(front: { checks += 1; return checks <= 2 ? 42 : 999 })
-        let out = e.execute(.press(keys: ["cmd", "shift", "q"]), mapping: nil)
+        let out = e.execute(.press(keys: ["cmd", "shift", "t"]), mapping: nil)
         #expect(!out.ok && out.error == Executor.targetChanged)
         let downs = poster.log.filter { $0.0.kind == .keyDown }.compactMap(\.0.key)
         let ups = poster.log.filter { $0.0.kind == .keyUp }.compactMap(\.0.key)
         #expect(downs == ["cmd"])
         #expect(ups.contains("cmd") && e.held.isEmpty)  // released, nothing left down
-        #expect(!downs.contains("q"))
+        #expect(!downs.contains("t"))
+    }
+
+    /// A line as the model writes it, through the parser: a chord only counts
+    /// if its key names can be written at all.
+    func line(_ text: String) -> Command {
+        guard case .command(let c)? = CommandParser.parse(text)?.result else {
+            Issue.record("did not parse: \(text)")
+            return .wait(ms: 0)
+        }
+        return c
+    }
+
+    func executor(_ mode: InputMode) -> (Executor, RecordingPoster) {
+        let poster = RecordingPoster()
+        let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
+        e.frontmostPID = { 42 }
+        e.frontmostWait = 0
+        e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        e.targetAlive = { _ in true }
+        e.restrictClicksToTarget = mode == .drive
+        return (e, poster)
+    }
+
+    /// Lock, log out and Force Quit chords reach loginwindow even when posted
+    /// to one process (control+cmd+q to a single pid locked a Mac): refused
+    /// before anything is posted, in every acting mode.
+    @Test(arguments: ["press ctrl+cmd+q", "press cmd+option+escape", "press cmd+shift+q", "press cmd+option+shift+q",
+                      "press rightcmd+ctrl+q", "press command+control+Q", "press cmd+opt+esc", "press fn+ctrl+cmd+q",
+                      "press cmd+option+shift+escape"])
+    func sessionChordsAreNeverPosted(text: String) {
+        for (mode, appOnly) in [(InputMode.drive, true), (.drive, false), (.background, true)] {
+            let (e, poster) = executor(mode)
+            e.restrictClicksToTarget = appOnly
+            let out = e.execute(line(text), mapping: nil)
+            #expect(!out.ok && out.error == Executor.sessionChordRefused, "\(mode) \(text)")
+            #expect(poster.log.isEmpty)
+        }
+    }
+
+    /// Where keys go only to the shared app, system shortcuts are refused
+    /// too, without relying on a live check that posting to a process keeps
+    /// them from the system. Whole-screen Drive still sends them.
+    @Test(arguments: ["press cmd+space", "press cmd+option+space", "press cmd+tab", "press cmd+shift+tab",
+                      "press cmd+shift+3", "press cmd+shift+4", "press cmd+shift+5", "press cmd+ctrl+shift+3",
+                      "press ctrl+shift+cmd+5", "press cmd+option+d", "press cmd+f5", "press option+cmd+f5",
+                      "press ctrl+f2", "press ctrl+f3", "press ctrl+f8", "press fn+ctrl+f2", "press rightcmd+space"])
+    func systemShortcutsStayOutOfTheSharedApp(text: String) {
+        for mode in [InputMode.drive, .background] {
+            let (e, poster) = executor(mode)
+            let out = e.execute(line(text), mapping: nil)
+            #expect(!out.ok && out.error == Executor.appOnlyChordRefused, "\(mode) \(text)")
+            #expect(poster.log.isEmpty)
+        }
+        let (whole, poster) = executor(.drive)
+        whole.restrictClicksToTarget = false  // the whole screen is shared
+        #expect(whole.execute(line(text), mapping: nil).ok, "\(text)")
+        #expect(poster.log.contains { $0.0.kind == .keyDown })
+    }
+
+    @Test func aSessionChordBuiltFromHeldKeysIsStoppedBeforeItsLastKey() {
+        let (e, poster) = privateDrive(front: { 42 })
+        #expect(e.execute(.hold(key: "control"), mapping: nil).ok)
+        #expect(e.execute(.hold(key: "cmd"), mapping: nil).ok)
+        let out = e.execute(.press(keys: ["q"]), mapping: nil)
+        #expect(!out.ok && out.error == Executor.sessionChordRefused)
+        #expect(!poster.log.contains { $0.0.kind == .keyDown && $0.0.key == "q" })
+        // Holding the last key instead of pressing it is stopped at posting time.
+        let held = e.execute(.hold(key: "q"), mapping: nil)
+        #expect(!held.ok && held.error == Executor.sessionChordRefused)
+        #expect(!poster.log.contains { $0.0.kind == .keyDown && $0.0.key == "q" })
+    }
+
+    /// Text typed while cmd or control is held goes out with their flags, so
+    /// `type "q"` after `hold control` and `hold cmd` would lock the Mac.
+    @Test func textIsNotTypedWhileCmdOrControlIsHeld() {
+        // (Background holds keys only in a running target app: its posting
+        // path is covered by aTypedChunkWithShortcutFlagsIsNeverPosted.)
+        for (mode, appOnly) in [(InputMode.drive, true), (.drive, false)] {
+            for mods in [["control", "cmd"], ["cmd"], ["rightcontrol"]] {
+                let (e, poster) = executor(mode)
+                e.restrictClicksToTarget = appOnly
+                for m in mods { #expect(e.execute(.hold(key: m), mapping: nil).ok) }
+                let out = e.execute(line("type \"q\""), mapping: nil)
+                #expect(!out.ok && out.error == Executor.modifiedTypeRefused, "\(mode) \(mods)")
+                #expect(!poster.log.contains { $0.0.kind == .unicode })
+            }
+        }
+        // Shift is only capitals: typing goes on.
+        let (e, poster) = privateDrive(front: { 42 })
+        #expect(e.execute(.hold(key: "shift"), mapping: nil).ok)
+        #expect(e.execute(.type(text: "q"), mapping: nil).ok)
+        #expect(poster.log.contains { $0.0.kind == .unicode })
+    }
+
+    @Test func aTypedChunkWithShortcutFlagsIsNeverPosted() throws {
+        for mode in [InputMode.drive, .background] {
+            let (e, poster) = executor(mode)
+            for mods in [["control", "cmd"], ["cmd"], ["control"]] {
+                #expect(throws: Executor.RefusedKeys.self) {
+                    try e.postAll([OSEvent(.unicode, flags: Keys.flags(for: mods), text: "q")], to: .process(42))
+                }
+            }
+            #expect(poster.log.isEmpty)
+            try e.postAll([OSEvent(.unicode, flags: Keys.flags(for: ["shift"]), text: "Q")], to: .process(42))
+            #expect(poster.log.count == 1)
+        }
+    }
+
+    @Test func ordinaryChordsStillRun() {
+        let (e, _) = privateDrive(front: { 42 })
+        for keys in [["cmd", "q"], ["cmd", "w"], ["control", "q"], ["cmd", "shift", "t"], ["escape"], ["cmd", "v"],
+                     ["cmd", "shift", "6"], ["control", "space"], ["f5"]] {
+            #expect(e.execute(.press(keys: keys), mapping: nil).ok, "\(keys)")
+        }
     }
 
     @Test func privateDriveTypesWhileTheSharedAppStaysInFront() {
         let (e, poster) = privateDrive(front: { 42 })
         let out = e.execute(.type(text: "hello"), mapping: nil)
-        #expect(out.ok && out.via == "hid-events")
+        #expect(out.ok && out.via == "pid-events")  // keys to the app's process, not HID
         #expect(poster.log.contains { $0.0.kind == .unicode && $0.0.text == "hello" })
-        #expect(poster.log.allSatisfy { $0.1 == .system })
+        // Keys go to the shared app's process, never the HID stream: a panel
+        // that takes keyboard focus (Spotlight, the emoji picker) or a system
+        // shortcut (a screenshot) never gets them.
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) })
+    }
+
+    @Test func privateDriveSendsShortcutsToTheSharedAppOnly() {
+        let (e, poster) = privateDrive(front: { 42 })
+        for keys in [["cmd", "v"], ["cmd", "shift", "t"], ["control", "a"]] {
+            #expect(e.execute(.press(keys: keys), mapping: nil).ok)
+        }
+        #expect(!poster.log.isEmpty && poster.log.allSatisfy { $0.1 == .process(42) })
+    }
+
+    @Test func privateDriveReleasesHeldKeysWhereTheyWentDown() {
+        var front: pid_t = 42
+        let (e, poster) = privateDrive(front: { front })
+        #expect(e.execute(.hold(key: "shift"), mapping: nil).ok)
+        #expect(e.held.keys == ["shift"])
+        // Another app comes forward before the next key: nothing is typed,
+        // and the shift an earlier line held goes up in the shared app.
+        front = 999
+        let out = e.execute(.type(text: "x"), mapping: nil)
+        #expect(!out.ok && out.error == Executor.keysOffTarget)
+        #expect(e.held.isEmpty)
+        #expect(!poster.log.contains { $0.0.kind == .unicode })
+        #expect(poster.log.contains { $0.0.kind == .keyUp && $0.0.key == "shift" && $0.1 == .process(42) })
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) })
     }
 
     @Test func wholeScreenDriveKeepsTypingIntoWhateverIsInFront() {
@@ -676,6 +817,23 @@ import Testing
         #expect(!mic.running)
     }
 
+    @Test func micStreamerEmitsSilentBuffersAsAudio() {
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+        let n = AVAudioFrameCount(48_000 * 0.2)
+        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n)!
+        buf.frameLength = n
+        for ch in 0..<2 { for i in 0..<Int(n) { buf.floatChannelData![ch][i] = 0 } }
+        let mic = MicStreamer()
+        var chunks = 0
+        var level = -1.0
+        mic.onChunk = { _ in chunks += 1 }
+        mic.onLevel = { level = $0 }
+        mic.handle(buf)
+        // Silence still arrives as PCM: only missing callbacks mean a dead mic.
+        #expect(chunks == 4 || chunks == 5)
+        #expect(level == 0)
+    }
+
     // MARK: Frame gate
 
     @Test func frameGateFindsChangedRegion() {
@@ -775,6 +933,9 @@ import Testing
 
     @Test func leavingTheWaitingStateAnswersNoOnce() {
         let m = BuddyModel()
+        var t = 100.0
+        m.clock = { t }
+        m.injectedReason = { nil }  // no input from Freefall in this test
         var answers: [(String, Bool)] = []
         m.onConfirm = { id, ok in answers.append((id, ok)) }
         m.requestConfirm(id: "c1", summary: "Press Send", countdown: 10)
@@ -783,7 +944,8 @@ import Testing
         #expect(answers.count == 1 && answers[0].0 == "c1" && answers[0].1 == false)
         // A user answer is sent once, not followed by a second "no".
         m.requestConfirm(id: "c2", summary: "Press Send", countdown: 10)
-        m.answerConfirm(true)
+        t += 1  // past the first half second
+        m.answerConfirm(true, source: .click)
         #expect(answers.count == 2 && answers[1].0 == "c2" && answers[1].1 == true)
     }
 

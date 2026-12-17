@@ -92,9 +92,9 @@ def test_never_again_once_a_line_of_the_turn_went_out():
 
 
 def test_another_provider_error_still_stops_at_once():
-    result, provider, _ = run(ProviderError("HTTP 500 from 127.0.0.1: model crashed"), 'done "never"\n')
+    result, provider, _ = run(ProviderError("HTTP 400 from 127.0.0.1: bad request"), 'done "never"\n')
     assert len(provider.calls) == 1
-    assert result.status == "error" and "HTTP 500" in result.error
+    assert result.status == "error" and "HTTP 400" in result.error
 
 
 def test_once_per_turn_a_later_turn_may_be_planned_again_too():

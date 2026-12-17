@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(translate("a b # c\n d", v), "abd");
     }
 
-    /// Code-keeper's #206 finding: the extra letters Python's `[a-z]` folds
+    /// The #206 review finding: the extra letters Python's `[a-z]` folds
     /// under IGNORECASE go first, so a trailing `-` stays a literal and never
     /// becomes a range up to İ (which would hold `/`, `.`, digits and `~`).
     #[test]

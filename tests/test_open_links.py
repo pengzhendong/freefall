@@ -23,6 +23,8 @@ def _mac_brain(monkeypatch):
     "request_text, address",
     [
         ("open example.com", "https://example.com"),
+        ("Open Amazon.com.", "https://Amazon.com"),
+        ("please open example.org:8443.", "https://example.org:8443"),
         ("Open github.com/trending", "https://github.com/trending"),
         ('please open "example.com/path?q=one&sort=two#top"', "https://example.com/path?q=one&sort=two#top"),
         ("open http://example.org:8080/a", "http://example.org:8080/a"),
@@ -74,6 +76,44 @@ def test_app_folder_and_longer_tasks_keep_their_meaning():
     for name in ["Safari.app", "com.apple.Safari", "README.md", "Downloads", "~/example.com", "/tmp/example.org"]:
         assert instant.match("open " + name).text == name
     assert instant.match("open example.com and find the docs") is None
+
+
+def test_sentence_punctuation_only_leaves_a_bare_domain():
+    # Quoted addresses are exact, and a path may really end in punctuation.
+    assert instant.match('open "example.com."') is None
+    assert instant.match("open example.com/path.").text == "https://example.com/path."
+    # Local names keep their meaning with a dictated full stop.
+    assert instant.match("open Safari.app.").text == "Safari.app"
+    assert instant.match("open Notes.").text == "Notes"
+
+
+def test_open_with_a_full_stop_follows_the_lead_rule():
+    # The release lead's rule for public #923: an app name always wins first;
+    # the URL fallback needs a host with a real TLD after stripping one
+    # trailing period, and opens https only.
+    assert instant.match("Open Notes.").text == "Notes"
+    assert instant.match("open Notes.app.").text == "Notes.app"
+    assert instant.match("open com.apple.Notes.").text == "com.apple.Notes"
+    assert instant.match("open Amazon.com.").text == "https://Amazon.com"
+    assert instant.match("open news.bbc.co.uk.").text == "https://news.bbc.co.uk"
+    # Only one period comes off, and only a period.
+    assert not instant.match("open Amazon.com..").text.startswith("https://")
+    assert not instant.match("open example.com!").text.startswith("https://")
+    # A name without a real TLD stays a name for the client to resolve.
+    for name in ["budget.csv", "notes.notatld", "photo.heic"]:
+        assert instant.match(f"open {name}.").text == name
+        assert instant.match(f"open {name}").text == name
+    # An explicit http link is never upgraded or stripped.
+    assert instant.match("open http://example.com.").text == "http://example.com."
+
+
+def test_tld_list_is_the_iana_root_zone():
+    from freefall.tlds import TLDS
+
+    assert {"com", "org", "io", "uk", "de", "dev", "app"} <= TLDS
+    assert not {"csv", "notatld", "heic", "local", "localhost"} & TLDS
+    assert all(t.isascii() and t.isalpha() and t.islower() for t in TLDS)
+    assert len(TLDS) > 1000
 
 
 def test_url_is_not_compared_to_the_frontmost_app_name():

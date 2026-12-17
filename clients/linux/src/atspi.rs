@@ -43,6 +43,23 @@ pub fn role(name: &str) -> (&'static str, bool) {
 /// as the name so a translated role name can not hide a password field).
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
 
+/// AtspiRole values of a dialog, an alert and a file chooser: containers
+/// whose title and text are the context of the buttons in them (checked as
+/// well as the role names, which can be translated).
+pub const ROLE_ALERT: u32 = 2;
+pub const ROLE_DIALOG: u32 = 16;
+pub const ROLE_FILE_CHOOSER: u32 = 19;
+
+/// A dialog, alert or file chooser, by numeric role or role name. Web
+/// dialogs (role="dialog", role="alertdialog") map to these in browsers.
+pub fn is_dialog(role: u32, role_name: &str) -> bool {
+    matches!(role, ROLE_ALERT | ROLE_DIALOG | ROLE_FILE_CHOOSER) || is_dialog_name(role_name)
+}
+
+fn is_dialog_name(role_name: &str) -> bool {
+    matches!(role_name, "dialog" | "alert" | "file chooser")
+}
+
 /// AtspiStateType bits used here.
 pub mod state {
     pub const ENABLED: u32 = 8;
@@ -69,6 +86,9 @@ pub struct Accessible {
     pub enabled: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
     pub rect: [i64; 4],
+    /// A dialog, alert or file chooser by its numeric role (`is_dialog`);
+    /// the role name is checked in `to_ax` too.
+    pub dialog: bool,
     pub children: Vec<Accessible>,
 }
 
@@ -88,6 +108,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         secure,
         owner: Some(app),
         rect: a.rect,
+        dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
         children: if secure {
             Vec::new()
         } else {
@@ -161,6 +182,32 @@ pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
 /// Actions tried in order for `press #N`.
 pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
+
+/// Index of the first `preferred` action of an element with `count`
+/// actions, matched on each action's untranslated name (Action.GetName).
+/// GetActions and GetLocalizedName give the desktop language's name
+/// ("Klicken" in German, "clicar" in Portuguese), which never matches the
+/// English list. `untranslated(i)` is None when GetName fails; that index
+/// then falls back to its name from GetActions, `localized[i]`.
+pub fn press_action_index(
+    count: usize,
+    localized: &[String],
+    mut untranslated: impl FnMut(i32) -> Option<String>,
+    preferred: &[&str],
+) -> Option<i32> {
+    let names: Vec<String> = (0..count)
+        .map(|i| {
+            untranslated(i as i32)
+                .or_else(|| localized.get(i).cloned())
+                .unwrap_or_default()
+                .to_lowercase()
+        })
+        .collect();
+    preferred
+        .iter()
+        .find_map(|p| names.iter().position(|n| n == p))
+        .map(|i| i as i32)
+}
 
 /// One listed element and the object it came from (for acting on it).
 #[derive(Debug, Clone, PartialEq)]
@@ -262,6 +309,7 @@ impl Walk<'_> {
             text,
             enabled,
             rect,
+            dialog: !secure && is_dialog(info.role, &info.role_name),
             children: Vec::new(),
         };
         if secure {
@@ -337,6 +385,42 @@ pub mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn a_press_is_found_whatever_the_desktop_language() {
+        // #1142: GTK under LANG=de_DE names a button's action "Klicken" in
+        // GetActions; GetName(0) still says "click".
+        let localized = vec!["Klicken".to_string()];
+        let untranslated = |i: i32| (i == 0).then(|| "click".to_string());
+        assert_eq!(press_action_index(1, &localized, untranslated, &PRESS_ACTIONS), Some(0));
+
+        // A check box under pt_BR: "alternar" is "toggle", and the
+        // preferred order still holds across indexes.
+        let localized = vec!["alternar".to_string(), "clicar".to_string()];
+        let names = ["toggle", "click"];
+        let untranslated = |i: i32| names.get(i as usize).map(|n| n.to_string());
+        assert_eq!(press_action_index(2, &localized, untranslated, &PRESS_ACTIONS), Some(1));
+    }
+
+    #[test]
+    fn an_unknown_action_is_never_pressed_in_any_language() {
+        // "Löschen" is "delete": no press-like name, so nothing is chosen,
+        // even though it is action 0.
+        let localized = vec!["Löschen".to_string()];
+        let untranslated = |_: i32| Some("delete".to_string());
+        assert_eq!(press_action_index(1, &localized, untranslated, &PRESS_ACTIONS), None);
+        assert_eq!(press_action_index(0, &[], |_: i32| None, &PRESS_ACTIONS), None);
+    }
+
+    #[test]
+    fn a_failed_get_name_falls_back_to_the_listed_name() {
+        // An English desktop's listed names are the untranslated ones.
+        let localized = vec!["expand".to_string(), "Press".to_string()];
+        assert_eq!(
+            press_action_index(2, &localized, |_: i32| None, &PRESS_ACTIONS),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn a_terminal_is_not_a_text_field() {
         // The brain treats "field" as a text field that keeps focus; Return
         // in a terminal runs a command, so it gets its own role.
@@ -369,6 +453,50 @@ pub mod tests {
         assert_eq!(names, ["User", "Log in"]);
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
+    }
+
+    #[test]
+    fn a_button_in_a_dialog_or_alert_carries_its_text() {
+        let app = TargetBinding { pid: 3, start_time: 4 };
+        let acc = |role: &str, name: &str, rect| Accessible {
+            role_name: role.into(),
+            name: name.into(),
+            enabled: true,
+            rect,
+            ..Default::default()
+        };
+        for (role_name, numeric) in [
+            ("dialog", false),
+            ("alert", false),
+            ("file chooser", false),
+            ("Dialogfenster", true),
+        ] {
+            let mut d = acc(role_name, "Delete report?", [0, 0, 300, 200]);
+            d.dialog = numeric; // a translated role name: the walk sets it from the numeric role
+            d.children = vec![
+                acc("label", "This cannot be undone.", [10, 10, 200, 20]),
+                acc("push button", "OK", [10, 100, 80, 20]),
+            ];
+            let mut win = acc("frame", "Reports", [0, 0, 300, 200]);
+            win.children = vec![acc("push button", "New", [200, 150, 80, 20]), d];
+            let (table, _) = element_table(&[to_ax(&win, app)], app, [300, 200]);
+            let by = |t: &str| {
+                table
+                    .iter()
+                    .find(|e| e.title.as_deref() == Some(t))
+                    .unwrap()
+                    .dialog
+                    .clone()
+            };
+            assert_eq!(
+                by("OK").as_deref(),
+                Some("Delete report? This cannot be undone."),
+                "{role_name}"
+            );
+            assert_eq!(by("New"), None, "{role_name}: outside the dialog");
+        }
+        assert!(is_dialog(ROLE_DIALOG, "Dialog") && is_dialog(ROLE_ALERT, "") && is_dialog(ROLE_FILE_CHOOSER, ""));
+        assert!(!is_dialog(23, "frame") && !is_dialog(39, "panel"));
     }
 
     /// A scripted AT-SPI bus: two applications, one of them the target.
@@ -658,6 +786,58 @@ pub mod tests {
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn the_walk_marks_a_dialog_by_its_numeric_role() {
+        // A translated role name: the numeric role still makes it a dialog.
+        let mut bus = FakeBus::fixture();
+        bus.add(
+            obj(":1.5", "/dlg"),
+            "Dialogfenster",
+            ROLE_DIALOG,
+            "Delete report?",
+            [150, 150, 200, 100],
+            vec![obj(":1.5", "/dlg/msg"), obj(":1.5", "/dlg/ok")],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/dlg/msg"),
+            "label",
+            29,
+            "This cannot be undone.",
+            [160, 160, 150, 20],
+            vec![],
+            None,
+        );
+        bus.add(
+            obj(":1.5", "/dlg/ok"),
+            "push button",
+            43,
+            "OK",
+            [160, 200, 60, 20],
+            vec![],
+            None,
+        );
+        bus.nodes
+            .get_mut(&obj(":1.5", "/w"))
+            .unwrap()
+            .1
+            .push(obj(":1.5", "/dlg"));
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let dialog = |t: &str| {
+            table
+                .iter()
+                .find(|e| e.title.as_deref() == Some(t))
+                .unwrap()
+                .dialog
+                .clone()
+        };
+        assert_eq!(dialog("OK").as_deref(), Some("Delete report? This cannot be undone."));
+        assert_eq!(dialog("Go"), None);
     }
 
     #[test]

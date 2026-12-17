@@ -50,6 +50,45 @@ def test_key_map_covers_shared_key_names():
     assert W.VK_NAMES["escape"] == 0x1B and W.VK_NAMES["return"] == 0x0D
 
 
+# public #290 (Theskr142), #1260: on Windows the CLI showed Quartz codes
+# (`cmd=0x37`, `return=0x24`) for keys the backend sends as 0x5B and 0x0D.
+@pytest.mark.parametrize(
+    "key, label",
+    [
+        ("return", "return=0x0d"),
+        ("a", "a=0x41"),
+        ("backspace", "delete=0x08"),
+        ("win", "cmd=0x5b"),
+        ("rightalt", "rightoption=0xa5"),
+        ("fn", "fn=none"),
+    ],
+)
+def test_windows_key_descriptions(monkeypatch, key, label):
+    from freefall.act import events
+    from freefall.act.keys import KEY_CODES
+    from freefall.commands import parse_line
+
+    monkeypatch.setattr(events, "sys", SimpleNamespace(platform="win32"), raising=False)
+    down, up = events.plan_events(parse_line(f"press {key}"), None, events.HeldState())
+    assert down.describe() == f"key_down({label})"
+    assert up.describe() == f"key_up({label})"
+    assert down.keycode == up.keycode == KEY_CODES[down.key]
+
+
+def test_macos_key_descriptions_keep_quartz_codes_and_flags(monkeypatch):
+    from freefall.act import events
+    from freefall.commands import parse_line
+
+    monkeypatch.setattr(events, "sys", SimpleNamespace(platform="darwin"), raising=False)
+    chord = events.plan_events(parse_line("press cmd+return"), None, events.HeldState())
+    assert [e.describe() for e in chord] == [
+        "key_down(cmd=0x37) flags=0x100000",
+        "key_down(return=0x24) flags=0x100000",
+        "key_up(return=0x24) flags=0x100000",
+        "key_up(cmd=0x37)",
+    ]
+
+
 def test_normalize_absolute_handles_multi_monitor_and_clamps():
     from freefall.act.windows import normalize_absolute
 
@@ -134,14 +173,152 @@ def test_unicode_types_utf16_code_units_without_layout(backend):
 
     b, sent = backend
     b.post(OSEvent("unicode", text="a\U0001f600"))
-    inputs = sent[-1]
-    assert len(inputs) == 6
+    assert [len(call) for call in sent] == [2, 4]  # one call per character; the pair stays whole
+    inputs = [i for call in sent for i in call]
     assert [i.ki.wScan for i in inputs] == [0x61, 0x61, 0xD83D, 0xD83D, 0xDE00, 0xDE00]
     assert [i.ki.dwFlags for i in inputs] == [
         W.KEYEVENTF_UNICODE,
         W.KEYEVENTF_UNICODE | W.KEYEVENTF_KEYUP,
     ] * 3
     assert all(i.ki.wVk == 0 and i.ki.dwExtraInfo == OUR_TAG for i in inputs)
+
+
+def test_typing_sends_one_character_per_call_with_the_measured_pause(monkeypatch):
+    # public #1260: one burst of KEYEVENTF_UNICODE records came out as "hello "
+    # then "l" x13 in Windows 11 Notepad; the Windows client types one
+    # character per SendInput call, 15 ms apart (public #939).
+    from freefall.act import windows as W
+    from freefall.act.events import OSEvent
+
+    log: list = []
+    b = W.WindowsBackend.__new__(W.WindowsBackend)
+    b._user32 = SimpleNamespace(MapVirtualKeyW=lambda vk, mode: 0x1C)
+    b._dispatch = lambda inputs: log.append(("send", "".join(chr(i.ki.wScan) for i in inputs[::2] if i.ki.wScan)))
+    monkeypatch.setattr(W.time, "sleep", lambda s: log.append(("sleep", s)))
+
+    b.post(OSEvent("unicode", text="hi there"))
+
+    sends = [x for kind, x in log if kind == "send"]
+    assert sends == list("hi there")
+    pauses = [x for kind, x in log if kind == "sleep"]
+    assert pauses == [W.TYPE_GAP_S] * 7 + [0.004]  # between characters, then the settle
+    assert W.TYPE_GAP_S == 0.015
+    # A pause sits between every two calls, never two calls in a row.
+    kinds = [kind for kind, _ in log]
+    assert all(a != b or a == "sleep" for a, b in zip(kinds, kinds[1:]))
+    log.clear()
+    b.post(OSEvent("unicode", text=""))
+    assert log == []
+
+
+def test_a_type_line_over_the_windows_limit_types_nothing():
+    # 15 ms a character: 1,000 characters take about 15 s, the Windows
+    # client's limit (public #1260, #1270). Longer lines are refused whole.
+    import asyncio
+
+    from freefall.act import windows as W
+    from freefall.act.executor import Executor
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+
+    class Backend:
+        max_type_chars = W.WindowsBackend.max_type_chars
+
+        def __init__(self):
+            self.posted = []
+
+        def post(self, ev):
+            self.posted.append(ev)
+
+    assert Backend.max_type_chars == 1_000
+    b = Backend()
+    ex = Executor(b, SessionClock(), live=True)
+    res = asyncio.run(ex.execute(parse_line('type "' + "a" * 1_001 + '"'), None))
+    assert b.posted == [] and res.error.startswith("type of 1001 characters refused")
+    assert "Split the text into type lines of at most 1000 characters" in res.error
+    res = asyncio.run(ex.execute(parse_line('type "' + "a" * 1_000 + '"'), None))
+    assert res.error is None and "".join(e.text for e in b.posted if e.kind == "unicode") == "a" * 1_000
+
+
+def test_a_long_type_line_is_refused_by_the_brain_and_the_run_goes_on(monkeypatch):
+    # The executor's refusal stopped a live CLI run (stops_on_refused_line), so
+    # the model could not split the text. The brain refuses it first, skips the
+    # rest of that turn (a Return must not submit an empty field), tells the
+    # model to split it, and the next turn types the parts.
+    import asyncio
+
+    from brain_host import as_brain_host
+    from test_brain import make
+
+    as_brain_host(monkeypatch, "windows")
+    scripts = [
+        'type "abcdefghijkl"\npress enter\ndone "typed"\n',
+        'type "abcdef"\ntype "ghijkl"\npress enter\ndone "typed"\n',
+    ]
+    brain, provider, backend, _ = make(scripts, platform="windows", early_done_threshold=None, verify_done=False)
+    brain.cfg.dry_run = False
+    backend.max_type_chars = 10
+    result = asyncio.run(brain.run("type the code and submit it"))
+
+    assert not brain.killswitch.stopped
+    # The fake screen never changes, so the done check reports "unverified";
+    # what matters is that the second turn ran.
+    assert result.status != "stopped" and result.turns >= 2
+    typed = [e.text for e in backend.posted if e.kind == "unicode"]
+    assert typed[:2] == ["abcdef", "ghijkl"]  # the long line never went out; the split ones did
+    assert "abcdefghijkl" not in typed
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert "type of 12 characters refused" in ctx2 and "Split the text" in ctx2
+    assert "(skipped: an earlier line was refused)" in ctx2
+
+
+def _held_after_turn_one(monkeypatch, script: str, **cfg):
+    import asyncio
+
+    from brain_host import as_brain_host
+    from test_brain import make
+
+    as_brain_host(monkeypatch, cfg.get("platform", "windows"))
+    brain, provider, backend, _ = make(
+        [script, 'done "ok"\n'], early_done_threshold=None, verify_done=False, max_turns=2, **cfg
+    )
+    brain.cfg.dry_run = False
+    backend.max_type_chars = 10
+    asyncio.run(brain.run("type it with shift held"))
+    downs = [e.key for e in backend.posted if e.kind == "key_down"]
+    ups = [e.key for e in backend.posted if e.kind == "key_up"]
+    ctx2 = provider.calls[1]["messages"][1].content
+    return downs, ups, ctx2, brain
+
+
+def test_a_release_still_runs_after_a_refusal_skips_the_turn(monkeypatch):
+    # hold shift; a refused long type line; release shift: the skip used to
+    # take the release too, and shift stayed down into the next turn.
+    downs, ups, ctx2, brain = _held_after_turn_one(
+        monkeypatch, 'hold shift\ntype "abcdefghijkl"\npress enter\nrelease shift\ndone "typed"\n', platform="windows"
+    )
+    assert downs == ["shift"] and ups == ["shift"]  # Return skipped, shift let go
+    # Let go in turn one, not only by the end-of-run release.
+    assert "release shift (ok)" in ctx2 and "release shift (skipped" not in ctx2
+    assert "type of 12 characters refused" in ctx2
+    assert "press enter (skipped: an earlier line was refused)" in ctx2
+    assert not brain.executor.held.keys
+
+
+def test_a_release_still_runs_after_a_background_refusal(monkeypatch):
+    # Same on main for Background mode: a global shortcut skips the rest of the turn.
+    downs, ups, ctx2, brain = _held_after_turn_one(
+        monkeypatch,
+        'hold shift\npress alt+tab\nrelease shift\ndone "switched"\n',
+        platform="windows",
+        background=True,
+        app_client=True,
+        app_response_timeout_s=0.05,
+    )
+    assert downs == ["shift"] and ups == ["shift"]
+    assert "release shift (ok)" in ctx2 and "release shift (skipped" not in ctx2
+    assert "refused: in Background mode" in ctx2
+    assert not brain.executor.held.keys
 
 
 def test_send_input_failure_surfaces_uipi(monkeypatch):

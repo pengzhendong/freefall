@@ -463,7 +463,8 @@ def test_doctor_lists_the_vercel_key_by_name_only(monkeypatch, capsys):
     assert main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert "vercel" in out and "found in $AI_GATEWAY_API_KEY" in out and KEY not in out
-    assert "Its key AI_GATEWAY_API_KEY is available here" in out
+    # doctor wraps its free text to the terminal (80 columns under pytest).
+    assert "Its key AI_GATEWAY_API_KEY is available here" in " ".join(out.split())
 
 
 def test_vercel_key_shape_is_redacted():

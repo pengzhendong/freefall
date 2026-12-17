@@ -159,13 +159,15 @@ def parse_table(data: dict) -> ElementTable:
         raise ValueError("invalid or oversized element list")
     w, h = frame
     out: dict[int, dict] = {}
+    seen: set[int] = set()
     for e in els:
         if not isinstance(e, dict):
             raise ValueError("invalid element")
         n, role = _int(e.get("n")), _clean_text(e.get("role"))
         box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or n < 1 or role is None or None in box or n in out:
+        if n is None or n < 1 or role is None or None in box or n in seen:
             raise ValueError("invalid element")
+        seen.add(n)
         x, y, ew, eh = box
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
             continue  # not on the frame: the model cannot see it, so it does not get it

@@ -16,7 +16,10 @@ from ..types import Frame, ToolSpec
 # $ per 1M tokens, from research/08-pricing.md (paid tier, 2026-12-14).
 # Keys: in_text, in_audio, in_image, out_text, out_audio.
 PRICES: dict[str, dict[str, float]] = {
+    "gemini-live-1": dict(in_text=0.75, in_audio=3.00, in_image=1.00, out_text=4.50, out_audio=12.00),
     "gemini-4-live": dict(in_text=0.75, in_audio=3.00, in_image=1.00, out_text=4.50, out_audio=12.00),
+    # Duplex bills session minutes (PER_MINUTE); tokens are its thinking only.
+    "gemini-live-duplex-1": dict(in_text=1.50, in_audio=0, in_image=0, out_text=7.50, out_audio=0),
     "gpt-realtime-2.1": dict(in_text=4.00, in_audio=32.00, in_image=5.00, out_text=24.00, out_audio=64.00),
     "gpt-realtime-2.1-mini": dict(in_text=0.60, in_audio=10.00, in_image=0.80, out_text=2.40, out_audio=20.00),
     "qwen3.8-omni-flash-realtime": dict(in_text=0.23, in_audio=0.93, in_image=0.23, out_text=0.70, out_audio=1.87),
@@ -25,6 +28,9 @@ PRICES: dict[str, dict[str, float]] = {
     "gemini-3.1-flash-lite": dict(in_text=0.25, in_audio=0.50, in_image=0.25, out_text=1.50, out_audio=1.50),
     "gpt-6-luna": dict(in_text=0.10, in_audio=0.10, in_image=0.10, out_text=0.50, out_audio=0.50),
 }
+# $ per session minute for models billed by time (paid tier, 2026-12-17):
+# gemini-live-duplex-1 is $0.09 audio + $0.015 for 1 fps video.
+PER_MINUTE: dict[str, float] = {"gemini-live-duplex-1": 0.105}
 DECISIONS_PER_M_INPUT = 0.10  # OpenAI Decisions API, output free
 STT_PER_MIN = {"gpt-4o-mini-transcribe": 0.003, "gpt-4o-transcribe": 0.006}
 
@@ -76,6 +82,8 @@ class LiveBackend(Protocol):
     name: str  # "gemini-live:gemini-4-live"
     model: str
     max_fps: float  # frames per second the provider accepts
+    # Optional `burst_fps`: changed frames per second for `LiveAgent.burst_s`
+    # after an act (default max_fps); never above what the provider accepts.
     audio_rate: int  # PCM16 sample rate the provider wants (we resample if needed)
     prefers_crops: bool  # each image is a separate, costly item: send changed regions
 

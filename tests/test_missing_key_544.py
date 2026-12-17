@@ -57,9 +57,39 @@ def test_spoken_request_without_key_says_no_key_not_speech_failure(monkeypatch):
             err = await _next_error(ws)
             assert err == {
                 "code": "missing_key",
-                "message": "No key for Anthropic. Add it in Settings > Models, or set ANTHROPIC_API_KEY.",
+                "message": "No key for Anthropic. Add it in Settings > Models, or export ANTHROPIC_API_KEY=<your key>.",
             }
             assert s.job is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("platform", "message"),
+    [
+        (
+            "windows",
+            "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start Freefall again.",
+        ),
+        (
+            "linux",
+            "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start Freefall from that terminal.",
+        ),
+        ("macos", "No key for OpenRouter. Add it in Settings > Models, or export OPENROUTER_API_KEY=<your key>."),
+    ],
+)
+def test_the_missing_key_fix_fits_the_clients_platform(monkeypatch, platform, message):
+    """Windows and Linux clients have no Settings > Models: name the command that sets the key there."""
+    _clear_keys(monkeypatch)
+
+    async def run():
+        cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
+        async with _session(cfg, "dry-run") as (ws, s):
+            s.platform = platform  # as session.create sets it for that client
+            await _send(ws, "input.text.append", text="write a short reply to this email")
+            err = await _next_error(ws)
+            assert err == {"code": "missing_key", "message": message}
+            assert err["message"].startswith("No key for OpenRouter.")  # the overlay's first words
 
     asyncio.run(run())
 
@@ -123,7 +153,7 @@ def test_every_no_key_message_starts_the_same_way(monkeypatch):
             return (await _next_error(ws))["message"]
 
     voice = asyncio.run(app_voice())
-    assert voice[:40] == "No key for OpenAI speech to text. Add it"
+    assert voice == "No key for OpenAI speech. See Settings."  # fits the overlay (40)
     with pytest.raises(SystemExit) as exc:
         cfg = Config(stt="openai:gpt-4o-mini-transcribe")
         asyncio.run(_voice_start(SimpleNamespace(voice=True, voice_file=None), cfg, None, None, print))

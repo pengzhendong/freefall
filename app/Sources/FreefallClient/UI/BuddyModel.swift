@@ -158,14 +158,54 @@ public final class BuddyModel: ObservableObject {
     public func say(_ text: String) { bubble = Bubble(text: text, style: .say, start: Self.now) }
     public func transcript(_ text: String) { bubble = Bubble(text: text, style: .transcript, start: Self.now) }
 
+    /// Who answered the confirmation pill; logged with every approval.
+    public enum ConfirmSource: String, Sendable {
+        case click, key
+        case accessibility = "accessibility action"
+        case program  // Freefall itself: a time-out, a state change, a demo
+    }
+
+    /// No approval counts in the first `approveSettle` seconds of a pill: an
+    /// input already on its way (a Return from the agent's typed line, a
+    /// click near where the pill appears) cannot press it.
+    public static let approveSettle = 0.5
+    var clock: () -> Double = { BuddyModel.now }
+    /// Why the input being handled now cannot be the user's (it was posted
+    /// by Freefall, or the executor is acting), or nil.
+    var injectedReason: () -> String? = { BuddyModel.liveInjectedReason() }
+    /// Local log lines (approvals and ignored approvals, with their source).
+    public var onLog: ((String) -> Void)?
+
+    static func liveInjectedReason() -> String? {
+        if let e = (NSApp as NSApplication?)?.currentEvent, InjectedInput.isOurs(e.cgEvent) {
+            return "the event was posted by Freefall"
+        }
+        return InjectedInput.shared.posting ? "Freefall was posting input" : nil
+    }
+
+    /// Why this approval does not count, or nil.
+    static func approvalRefusal(sinceShown: Double, injected: String?) -> String? {
+        if sinceShown < approveSettle { return "it came less than \(approveSettle) s after the pill appeared" }
+        return injected
+    }
+
     public func requestConfirm(id: String, summary: String, countdown: Double) {
-        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: Self.now)
+        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
         Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
     }
 
-    public func answerConfirm(_ approved: Bool) {
+    /// A "no" always counts. A "yes" counts only from the user: never in the
+    /// first `approveSettle` seconds, never from input Freefall posted.
+    public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
         guard let c = confirm else { return }
+        if approved {
+            if let why = Self.approvalRefusal(sinceShown: clock() - c.start, injected: injectedReason()) {
+                onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
+                return
+            }
+            onLog?("confirmation \(c.id) approved (\(source.rawValue))")
+        }
         confirm = nil
         if !approved { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, approved)

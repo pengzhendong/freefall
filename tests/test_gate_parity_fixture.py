@@ -55,7 +55,7 @@ def test_every_text_gets_the_same_deny_verdicts():
         text, flags = case[0], case[1]
         n = g.normalize_for_deny(text)
         want_n = case[2] if len(case) > 2 else text
-        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1
+        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1 | int(g.windows_asks(text)) << 2
         if n != want_n or got != flags:
             bad.append((text, flags, got))
     assert not bad, f"{len(bad)} texts changed verdict; {REGENERATE}: {bad[:5]}"
@@ -139,6 +139,10 @@ def _rust_raw(name: str) -> str:
 def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("DENY_TEXT") == g.DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT") == g.WINDOWS_DENY_TEXT.pattern
+    assert _rust_raw("WINDOWS_ASK_TEXT") == g.WINDOWS_ASK_TEXT.pattern
+    assert _rust_raw("WINDOWS_DENY_TEXT_V1") == g.WINDOWS_DENY_TEXT_V1.pattern
+    assert _rust_raw("WINDOWS_DENY_TEXT_ANYWHERE") == g.WINDOWS_DENY_TEXT_ANYWHERE.pattern
+    assert _rust_raw("INVISIBLE_MARKS") == g._INVISIBLE_MARKS
 
 
 def _members(ranges) -> set[int]:
@@ -178,5 +182,5 @@ def test_probes_and_fuzz_get_the_same_verdicts():
     for case in f["probes"] + f["fuzz"]["cases"]:
         text, flags = case[0], case[1]
         n = g.normalize_for_deny(text)
-        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1
+        got = int(bool(g.DENY_TEXT.search(n))) | int(g.windows_deny(text)) << 1 | int(g.windows_asks(text)) << 2
         assert (n, got) == (case[2] if len(case) > 2 else text, flags), text

@@ -8,7 +8,7 @@ from dataclasses import asdict
 import httpx
 
 from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming
+from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
 
 
 def image_part(frame: Frame):
@@ -64,7 +64,11 @@ class OpenAIResponses:
                     # The body says why (invalid_api_key, model_not_found,
                     # rate_limit_exceeded); keys are scrubbed from it.
                     reason = _safe_error_text(await response.aread(), limit=200)
-                    raise ProviderError(f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""))
+                    raise ProviderError(
+                        f"HTTP {response.status_code} from {host}" + (f": {reason}" if reason else ""),
+                        status=response.status_code,
+                        retry_after=parse_retry_after(response.headers.get("retry-after")),
+                    )
                 saw_event = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):

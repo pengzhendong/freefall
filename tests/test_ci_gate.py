@@ -143,7 +143,7 @@ def test_release_fills_the_cask_version_and_sha256():
 def test_the_real_cask_can_be_filled():
     cask = ROOT / "packaging" / "homebrew" / "freefall.rb"
     if not cask.is_file():
-        pytest.skip("no cask in this tree (the public export has none)")
+        pytest.skip("no Homebrew cask in this tree")
     out = load_script("fill_cask").fill(cask.read_text(), "1.2.3", "cd" * 32)
     assert 'version "1.2.3"' in out and "0" * 64 not in out
 

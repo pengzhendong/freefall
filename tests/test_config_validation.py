@@ -64,6 +64,17 @@ def test_integer_is_accepted_for_a_float_field(tmp_path):
     assert cfg.fps == 4.0 and isinstance(cfg.fps, float)
 
 
+def test_env_list_ignores_spaces_around_commas(tmp_path, monkeypatch):
+    """A space after a comma is how people write lists. The second id was
+    stored as " com.two", which never matches the real bundle id, so that
+    app stayed in the screenshot."""
+    monkeypatch.setenv("FREEFALL_EXCLUDE_BUNDLE_IDS", "com.one, com.two, , com.three")
+    monkeypatch.setenv("FREEFALL_ALLOWED_PROVIDERS", "openai, anthropic")
+    cfg = load_config(write(tmp_path, ""))
+    assert cfg.exclude_bundle_ids == ["com.one", "com.two", "com.three"]
+    assert cfg.allowed_providers == ["openai", "anthropic"]
+
+
 def test_valid_values_still_load(tmp_path):
     cfg = load_config(
         write(

@@ -88,8 +88,8 @@ The brain stays Python and ships inside each installer.
 ## Help wanted: first tasks
 
 Windows: all six steps below are built (`clients/windows/README.md`). The
-Windows API code type-checks from any OS and runs for the first time on the
-`windows-latest` CI runner; reports from real Windows machines are welcome.
+Windows API code type-checks from any OS and runs on the `windows-latest`
+CI runner; reports from real Windows machines are welcome.
 
 Windows, in order:
 

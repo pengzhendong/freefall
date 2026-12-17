@@ -11,6 +11,14 @@ from freefall.server.session import Session
 from freefall.types import Frame
 
 
+def app_fields(mcp):
+    """An MCP task record (or list) as the app sees it: MCP adds `outcome`
+    (public #1164), task.updated does not."""
+    if isinstance(mcp, list):
+        return [app_fields(t) for t in mcp]
+    return {k: v for k, v in mcp.items() if k != "outcome"}
+
+
 @asynccontextmanager
 async def session():
     s = Session(Config(provider="fake", decider="fake"), ws=object())
@@ -44,7 +52,7 @@ def test_note_waits_for_acknowledgement(reply, status):
             s.request = request
             result = await s.call("act", lines=['note "blue"'])
             assert result == [f'note "blue" ({status})']
-            saved = await s.call("task_status", id=task.id)
+            saved = app_fields(await s.call("task_status", id=task.id))
             assert saved["notes"] == (["existing", "blue"] if status == "ok" else ["existing"])
             assert updates(s) == ([saved] if status == "ok" else [])
             assert before == [(["existing"], [])]
@@ -68,7 +76,7 @@ def test_note_keeps_the_original_target_while_waiting(active):
             assert s.tasks.notes(s.tasks.active().id) == []
             if first:
                 assert s.tasks.notes(first.id) == ["blue"]
-            assert updates(s) == await s.call("tasks")
+            assert updates(s) == app_fields(await s.call("tasks"))
 
     asyncio.run(run())
 

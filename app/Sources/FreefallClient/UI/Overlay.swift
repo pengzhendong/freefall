@@ -28,8 +28,24 @@ final class OverlayPanel: NSPanel {
     override var ignoresMouseEvents: Bool {
         didSet { OwnWindows.set(windowNumber, ignoresMouseEvents: ignoresMouseEvents) }
     }
-    override var canBecomeKey: Bool { true }  // Return / Esc on the confirmation pill
+    override var canBecomeKey: Bool { true }  // Esc on the confirmation pill
     override var canBecomeMain: Bool { false }
+
+    /// Input Freefall posted itself never reaches the pill: the agent cannot
+    /// answer its own question.
+    override func sendEvent(_ event: NSEvent) {
+        if Self.dropsInjected(event.type, event.cgEvent) { return }
+        super.sendEvent(event)
+    }
+
+    static let inputTypes: Set<NSEvent.EventType> = [
+        .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+        .otherMouseDown, .otherMouseUp,
+    ]
+
+    static func dropsInjected(_ type: NSEvent.EventType, _ event: CGEvent?) -> Bool {
+        inputTypes.contains(type) && InjectedInput.isOurs(event)
+    }
 }
 
 struct PillFrameKey: PreferenceKey {
@@ -191,7 +207,7 @@ struct PillContent: View {
         Group {
             if let c = model.confirm {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
-                            onApprove: { model.answerConfirm(true) }, onCancel: { model.answerConfirm(false) })
+                            onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
                 LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })

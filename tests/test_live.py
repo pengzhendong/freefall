@@ -14,7 +14,7 @@ from PIL import Image
 from freefall.config import Config
 from freefall.elements import ElementStore
 from freefall.live import Resolver, make_backend, match_ax
-from freefall.live.agent import LiveAgent, act_failed, voiced
+from freefall.live.agent import QUEUED_AFTER_DENY, LiveAgent, act_failed, voiced
 from freefall.live.base import LiveEvent, Usage, resample_pcm16
 from freefall.live.fake import FakeLiveBackend
 from freefall.live.gemini import GeminiLiveBackend, usage_from
@@ -243,6 +243,7 @@ def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
         session = Mock()
         session.ring.wait_for = AsyncMock(side_effect=frames)
         session.ring.newest.side_effect = frames
+        session.frame_hold.return_value = None  # no frame is held
         backend = OpenAIRealtimeBackend(api_key="k")
         backend.keep_images = limit
         backend._ws = AsyncMock()
@@ -844,6 +845,7 @@ def test_tool_act_stops_after_a_refused_confirm_on_a_name_that_says_ok():
         agent.s = s
         agent.refs = {}
         agent.act_lock = asyncio.Lock()
+        agent.denials = 0
         agent.last_act_t = None
         seen = []
 
@@ -870,6 +872,7 @@ def test_tool_act_does_not_stop_after_typing_those_words():
         agent.s = s
         agent.refs = {}
         agent.act_lock = asyncio.Lock()
+        agent.denials = 0
         agent.last_act_t = None
         seen = []
 
@@ -976,7 +979,7 @@ def live_confirm_session(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
     from freefall.server import dispatch
 
-    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=()):
+    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
     monkeypatch.setattr(SafetyGate, "assess", risky)
@@ -1021,7 +1024,13 @@ def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_i
                         await s.start(text, user=True)
                 assert not (await s.live.tool_task("delegate", "send the invoice"))["ok"]
                 assert (await asyncio.create_task(s.live_act(["press return"])))[0].startswith("busy")
-                assert not (await asyncio.create_task(s.live.tool_draw(["draw box 1 1 20 20"])))["ok"]
+                # A valid Live draw waits behind the pending act: nothing is drawn or asked.
+                await s.live._on_event(
+                    LiveEvent("tool_call", call_id="d1", name="draw", args={"lines": ["box 1 1 20 20"]})
+                )
+                (drawing,) = s.live.tasks - {act}
+                await asyncio.sleep(0.05)
+                assert not drawing.done() and s.acting_owner is act
                 with pytest.raises(ValueError, match="busy"):
                     await s.insert_answer("hello")
                 with pytest.raises(ValueError, match="busy"):
@@ -1030,7 +1039,7 @@ def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_i
                     await s.call("set_mode", mode="dry-run")
                 await s.stop()
                 # Stop waited for the Live batch: the turn is free and the question is gone.
-                assert act.done() and not s.acting and ask["confirm_id"] not in s.pending
+                assert act.done() and drawing.done() and not s.acting and ask["confirm_id"] not in s.pending
                 s.idle()
                 # A late "yes" for the dropped question runs nothing.
                 await s.receive(
@@ -1063,10 +1072,13 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
             async with asyncio.timeout(3):
                 task = await s.live.tool_task("delegate", "scroll down")
                 first = await commands.get()
+                # A valid draw line while the delegated task holds the turn is refused as busy.
+                drawn = await s.live.tool_draw(["box 1 1 20 20"])
+                assert not drawn["ok"] and drawn["done"][0].startswith("busy"), drawn
                 # Dispatch through Live so the stop call itself is in the set of active tools.
                 await s.live._on_event(LiveEvent("tool_call", call_id="stop", name="task", args={"op": "stop"}))
                 await asyncio.gather(*s.live.tasks, return_exceptions=True)
-                assert ("task", {"ok": True}) in s.live.backend.results
+                assert s.live.backend.results == [("task", {"ok": True})], s.live.backend.results
                 assert s.job.cancelled() and not s.pending and not s.stopping
                 assert (await s.call("task_status", id=task["task_id"]))["state"] == "stopped"
 
@@ -1079,6 +1091,85 @@ def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
                 await s.receive(json.dumps(dict(type="computer.command.results", data=dict(results=[ack]))))
                 await s.job
                 assert [line for _, _, line in s.acted] == [second["line"]]
+                s.idle()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_a_denied_live_act_drops_the_acts_and_draws_queued_behind_it(monkeypatch):
+    async def run():
+        s, sent = live_confirm_session(monkeypatch)
+        await s.live_start()
+        try:
+            async with asyncio.timeout(5):
+                calls = [
+                    ("a1", "act", ['type "pay now"']),
+                    ("a2", "act", ["press return"]),
+                    ("d1", "draw", ["box 1 1 20 20"]),
+                ]
+                for cid, name, lines in calls:
+                    await s.live._on_event(LiveEvent("tool_call", call_id=cid, name=name, args={"lines": lines}))
+                ask = await next_of(sent, "confirm.request")
+                await s.receive(
+                    json.dumps(dict(type="confirm.reply", data=dict(confirm_id=ask["confirm_id"], approved=False)))
+                )
+                await asyncio.gather(*s.live.tasks, return_exceptions=True)
+                (denied, queued_act, queued_draw) = s.live.backend.results
+                assert denied[0] == "act" and not denied[1]["ok"] and "denied" in denied[1]["error"], denied
+                assert queued_act == ("act", {"ok": False, "done": [], "error": QUEUED_AFTER_DENY})
+                assert queued_draw == ("draw", {"ok": False, "done": [], "error": QUEUED_AFTER_DENY})
+                # Only the denied line was asked about, and nothing reached the app.
+                assert all(k != "confirm.request" for k, _ in list(sent._queue))
+                assert all(k != "computer.commands" for k, _ in list(sent._queue))
+                assert not s.acting
+                s.idle()
+                # An act the model sends after the deny is asked about as usual.
+                await s.live._on_event(
+                    LiveEvent("tool_call", call_id="a3", name="act", args={"lines": ["press return"]})
+                )
+                again = await next_of(sent, "confirm.request")
+                assert again["confirm_id"] != ask["confirm_id"]
+                await s.stop()
+            assert not s.acted
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_stop_does_not_wait_long_for_a_stalled_live_tool_reply(monkeypatch):
+    """A cancelled Live tool lets go of the turn, then sends "stopped by the
+    user"; a stalled provider socket must not hold stop for that send."""
+    from freefall.server import session as session_mod
+
+    monkeypatch.setattr(session_mod, "LIVE_TOOL_STOP_WAIT_S", 0.2)
+
+    async def run():
+        s, sent = live_confirm_session(monkeypatch)
+        await s.live_start()
+        stalled = asyncio.Event()
+
+        async def send_tool_result(call_id, name, result):
+            stalled.set()
+            await asyncio.Event().wait()  # the socket never drains
+
+        s.live.backend.send_tool_result = send_tool_result
+        try:
+            async with asyncio.timeout(5):
+                await s.live._on_event(
+                    LiveEvent("tool_call", call_id="a1", name="act", args={"lines": ['type "pay now"']})
+                )
+                (act,) = s.live.tasks
+                await next_of(sent, "confirm.request")
+                loop = asyncio.get_running_loop()
+                t0 = loop.time()
+                await s.stop()
+                assert loop.time() - t0 < 1.5
+                # The reply is still stuck, but the turn is free.
+                await stalled.wait()
+                assert not act.done() and not s.acting and not s.stopping
                 s.idle()
         finally:
             await s.close()
@@ -1352,7 +1443,9 @@ def test_qwen_audio_dispatch_and_session_update(monkeypatch):
     assert legacy.session_update("sys", [])["session"]["modalities"] == ["text"]
     assert "input_audio_transcription" not in legacy.session_update("sys", [])["session"]
 
-    old = QwenAudioRealtimeBackend("qwen-audio-3.0-realtime-flash", api_key="k", base_url="https://x.invalid/api-ws/v1/")
+    old = QwenAudioRealtimeBackend(
+        "qwen-audio-3.0-realtime-flash", api_key="k", base_url="https://x.invalid/api-ws/v1/"
+    )
     assert old.voice == "longanqian"
     assert old.url() == "wss://x.invalid/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-flash"
     assert old.turn_detection() == {"type": "server_vad", "threshold": 0.5, "silence_duration_ms": 300}
@@ -1393,8 +1486,14 @@ def test_qwen_audio_events_transcripts_tools_and_usage():
         dict(type="response.audio_transcript.delta", delta="答"),
         dict(type="response.audio.delta", delta=base64.b64encode(b"\x01\x02\x03").decode()),
         dict(type="response.function_call_arguments.done", call_id="c1", name="say", arguments='{"text":"hi"}'),
-        dict(type="response.output_item.done", item=dict(type="function_call", call_id="c1", name="say", arguments='{"text":"hi"}')),
-        dict(type="response.output_item.done", item=dict(type="function_call", call_id="c2", name="find", arguments="not-json")),
+        dict(
+            type="response.output_item.done",
+            item=dict(type="function_call", call_id="c1", name="say", arguments='{"text":"hi"}'),
+        ),
+        dict(
+            type="response.output_item.done",
+            item=dict(type="function_call", call_id="c2", name="find", arguments="not-json"),
+        ),
         dict(
             type="response.done",
             response=dict(
@@ -1461,9 +1560,7 @@ def test_qwen_audio_events_error_interrupt_and_text_mode():
 
     async def text_mode():
         b = QwenAudioRealtimeBackend(api_key="k", speak=False)
-        b._ws = Mock(
-            recv=AsyncMock(side_effect=[json.dumps(dict(type="response.text.delta", delta="hi"))])
-        )
+        b._ws = Mock(recv=AsyncMock(side_effect=[json.dumps(dict(type="response.text.delta", delta="hi"))]))
         events = b.events()
         ev = await anext(events)
         await events.aclose()

@@ -28,6 +28,7 @@ FIXTURE_SCRIPT: list[list[tuple[str, dict]]] = [
 
 class FakeLiveBackend:
     max_fps = 1.0
+    burst_fps = 2.5
     audio_rate = 24_000
     prefers_crops = False
 

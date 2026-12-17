@@ -92,14 +92,22 @@ pub fn x_button(b: Button) -> u8 {
     }
 }
 
-/// Scroll clicks as X buttons: one press and release per unit.
+/// Wheel lines (positive up or left, as `PlannedEvent::Scroll`) as X button
+/// clicks: 4 up, 5 down, 6 left, 7 right. A click is one notch, three lines
+/// (`LINES_PER_NOTCH`, the brain's 120 px `NOTCH_PX`), rounded to the nearest
+/// notch, at least one for any non-zero distance and at most 100.
 pub fn scroll_buttons(dx: i64, dy: i64) -> Vec<(u8, u32)> {
+    use freefall_client_core::plan::LINES_PER_NOTCH;
+    let notches = |lines: i64| {
+        let n = lines.unsigned_abs().saturating_add(LINES_PER_NOTCH as u64 / 2) / LINES_PER_NOTCH as u64;
+        n.clamp(1, 100) as u32
+    };
     let mut out = Vec::new();
     if dy != 0 {
-        out.push((if dy < 0 { 4 } else { 5 }, dy.unsigned_abs().min(100) as u32));
+        out.push((if dy > 0 { 4 } else { 5 }, notches(dy)));
     }
     if dx != 0 {
-        out.push((if dx < 0 { 6 } else { 7 }, dx.unsigned_abs().min(100) as u32));
+        out.push((if dx > 0 { 6 } else { 7 }, notches(dx)));
     }
     out
 }
@@ -131,8 +139,11 @@ mod tests {
         assert_eq!(char_keysym('é'), Some(0xe9));
         assert_eq!(char_keysym('€'), Some(0x0100_20ac));
         assert_eq!(char_keysym('\u{7}'), None);
-        assert_eq!(scroll_buttons(0, -3), vec![(4, 3)]);
-        assert_eq!(scroll_buttons(2, 1), vec![(5, 1), (7, 2)]);
+        // Lines, positive up and left; a click is a notch of three lines.
+        assert_eq!(scroll_buttons(0, 9), vec![(4, 3)]);
+        assert_eq!(scroll_buttons(-2, -1), vec![(5, 1), (7, 1)]);
+        assert_eq!(scroll_buttons(-5, 0), vec![(7, 2)]);
+        assert_eq!(scroll_buttons(0, i64::MIN), vec![(5, 100)]);
         assert_eq!(x_button(Button::Right), 3);
         assert_eq!(evdev_button(Button::Left), 0x110);
         assert!(MODIFIERS.contains(&keysym("ctrl").unwrap()));

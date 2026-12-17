@@ -1,5 +1,5 @@
 //! The deny patterns stay linear on adversarial input in the Rust engine
-//! (code-keeper, #321). Same list and rules as
+//! (review of #321). Same list and rules as
 //! tests/test_gate_backtracking.py: every prefix with every unit of
 //! fixtures/backtracking.json, repeated n times and to the 2,000-character
 //! cap. A search must not grow faster than linear, must not hit the
@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use freefall_gate::deny::{deny_text, normalize_for_deny, windows_deny_text};
+use freefall_gate::deny::{deny_text, normalize_for_deny, windows_asks, windows_deny_text};
 use serde_json::Value;
 
 /// Below this a timing is mostly noise, so growth is not judged on it.
@@ -84,7 +84,11 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
         .map(|v| v.as_u64().unwrap() as usize)
         .collect();
     let cap = data["cap"].as_u64().unwrap() as usize;
-    let checks: [(&str, Check); 2] = [("deny", deny), ("windows", windows_deny_text)];
+    let checks: [(&str, Check); 3] = [
+        ("deny", deny),
+        ("windows", windows_deny_text),
+        ("windows_ask", windows_asks),
+    ];
     let mut slow = vec![];
     let mut worst = (0.0, String::new());
     for prefix in strs("prefixes") {

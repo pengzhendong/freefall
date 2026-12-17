@@ -56,6 +56,76 @@ public enum ModelChoice {
     /// Saving a key while the Demo model is selected selects that key's
     /// provider: Demo never silently stays on after the user set up a real
     /// model. Any other selection is the user's own choice and is kept.
+    // MARK: - The benchmark's best for the first provider that works
+
+    /// The one default: the OpenRouter provider on its benchmark best overall
+    /// (model_picks.json), the same as the brain's `Config.provider`.
+    public static let defaultProvider = "OpenRouter"
+    public static var defaultModel: String { preselectedModel(provider: defaultProvider) }
+    public static var defaultSpec: String { BrainLaunch.spec(provider: defaultProvider, model: defaultModel) }
+
+    /// The model a provider starts on when the user connects it: its
+    /// benchmark best overall when that passed every safety check, else the
+    /// provider's usual default.
+    public static func preselectedModel(provider name: String, picks: ModelPicks = .shared) -> String {
+        let p = BrainLaunch.provider(named: name)
+        return picks.defaultModel(vendor: p.vendor, fallback: p.defaultModel)
+    }
+
+    /// Ollama model names that take images. Kept in step with
+    /// `VISION_HINTS` in src/freefall/first_model.py.
+    static let visionHints = ["qwen3-vl", "qwen2.5vl", "qwen3.5", "holo", "llava", "llama3.2-vision", "minicpm-v",
+                              "moondream", "gemma3", "granite3.2-vision", "mistral-small3", "-vl", "vision"]
+
+    /// A pulled Ollama model that can see the screen: the Local default when
+    /// it is pulled, else the first that looks like a vision model.
+    public static func visionModel(_ pulled: [String]) -> String? {
+        let names = pulled.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let local = BrainLaunch.provider(named: "Local").defaultModel
+        if names.contains(local) { return local }
+        return names.first { n in visionHints.contains { n.lowercased().contains($0) } }
+    }
+
+    /// Providers with a key, in the Settings order.
+    static var keyedProviders: [BrainLaunch.Provider] { BrainLaunch.providers.filter { $0.keyAccount != nil } }
+
+    /// The model a new user starts on (same rule as first_model.pick):
+    /// 1. Providers with a key whose benchmark best overall passed every
+    ///    safety check, cheapest per task first.
+    /// 2. The ChatGPT plan, when the Codex CLI is signed in with ChatGPT.
+    /// 3. Any other provider with a key, in the Settings order, unless its
+    ///    model failed a safety check in the benchmark (a Gemini key alone
+    ///    never makes Gemini 3.1 Flash Lite the default).
+    /// 4. Local (Ollama), when a vision model is already pulled.
+    /// 5. The Demo model: no key, no network, dry run only.
+    /// The disclosure names the chosen provider's company before anything is
+    /// sent (AppState.connect waits for that consent).
+    public static func firstWorking(keySaved: (String) -> Bool, chatgpt: ChatGPTPlan.SignIn,
+                                    ollamaModels: [String], picks: ModelPicks = .shared) -> (provider: String, model: String) {
+        let keyed = keyedProviders
+        let measured = picks.measuredSafeOrder(vendors: keyed.map(\.vendor))
+        for vendor in measured {
+            if let p = keyed.first(where: { $0.vendor == vendor }), let account = p.keyAccount, keySaved(account) {
+                return (p.name, preselectedModel(provider: p.name, picks: picks))
+            }
+        }
+        if chatgpt.usable { return (ChatGPTPlan.providerName, BrainLaunch.provider(named: ChatGPTPlan.providerName).defaultModel) }
+        for p in keyed where !measured.contains(p.vendor) {
+            let model = preselectedModel(provider: p.name, picks: picks)
+            if let account = p.keyAccount, keySaved(account), !picks.unsafe(model) { return (p.name, model) }
+        }
+        if let vision = visionModel(ollamaModels) { return ("Local", vision) }
+        return ("Demo", BrainLaunch.provider(named: "Demo").defaultModel)
+    }
+
+    /// Whether `firstWorking` could still find a better model once the slow
+    /// checks (Codex sign-in, Ollama's list) answer: anything below the ChatGPT plan.
+    public static func mayImprove(provider name: String, picks: ModelPicks = .shared) -> Bool {
+        let vendor = BrainLaunch.provider(named: name).vendor
+        if name == ChatGPTPlan.providerName { return false }
+        return !picks.measuredSafeOrder(vendors: keyedProviders.map(\.vendor)).contains(vendor)
+    }
+
     public static func providerAfterSavingKey(current name: String, account: String) -> String? {
         guard BrainLaunch.provider(named: name).scripted else { return nil }
         return BrainLaunch.providers.first { $0.keyAccount == account }?.name
@@ -66,7 +136,7 @@ public enum ModelChoice {
     public static func providerAfterChatGPTOff(previous: String?) -> String {
         guard let previous, BrainLaunch.providers.contains(where: { $0.name == previous }),
               !BrainLaunch.provider(named: previous).scripted, previous != ChatGPTPlan.providerName
-        else { return "OpenAI" }
+        else { return defaultProvider }
         return previous
     }
 }

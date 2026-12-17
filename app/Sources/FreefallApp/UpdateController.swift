@@ -65,8 +65,19 @@ final class UpdateController: NSObject {
         check(.daily)
     }
 
+    /// Restart (an update or a rollback) waits while anything is under way.
+    /// The brain says Listening between tasks and Paused after Stop, so the
+    /// label counts only Thinking, Working, Waiting for you and an open mic.
+    /// Whatever the label says, and with the brain gone too: a confirmation
+    /// still on screen, a request waiting for the brain, a command batch
+    /// queued or running, a key or button held down. A task counts only while
+    /// connected and only in this brain session: an earlier session that quit
+    /// mid-task leaves its record "active" in history for good.
     var taskRunning: Bool {
-        state.current != nil || ![.idle, .done, .error].contains(state.label)
+        let activeTask = state.status == .connected && state.brainSession != nil
+            && TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil
+        return activeTask || state.menuBarActivity.isActive || state.overlay.model.confirm != nil
+            || !state.pendingText.isEmpty || state.session?.inputUnfinished == true
     }
 
     func runner() -> UpdateCheck.Runner? {
